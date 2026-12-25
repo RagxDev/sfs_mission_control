@@ -384,6 +384,15 @@
         }
         @media (min-width: 1280px) {
             .xl\:grid-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+            .xl\:grid-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+        }
+        .col-span-full { grid-column: 1 / -1; }
+
+        /* Inventory 4:5 Portrait Card Media Container */
+        .sfs-card-media-4-5 {
+            aspect-ratio: 4 / 5;
+            width: 100%;
+            padding: 0;
         }
 
         /* =========================================================
@@ -491,8 +500,10 @@
         }
 
         /* SFS Form Inputs & Dropdowns */
-        .sfs-input, .sfs-select, .sfs-textarea {
+        :where(.sfs-input, .sfs-select, .sfs-textarea) {
             width: 100%;
+        }
+        .sfs-input, .sfs-select, .sfs-textarea {
             background: #0d121a;
             border: 1px solid #2d3b50;
             border-radius: 0.5rem;
@@ -904,14 +915,14 @@
 
                     <!-- Search, Sort & Status Filter Strip -->
                     <div class="sfs-panel p-3 sm:p-3.5 flex flex-col lg:flex-row gap-3 items-stretch lg:items-center justify-between">
-                        <div class="relative flex-1 lg:max-w-md">
+                        <div class="relative flex-1 min-w-0 lg:max-w-md">
                             <label for="inventorySearch" class="sr-only">Search inventory</label>
                             <svg class="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
                                 <circle cx="11" cy="11" r="8"/><path stroke-linecap="round" d="M21 21l-4.35-4.35"/>
                             </svg>
                             <input id="inventorySearch" type="text" placeholder="Search designation, body, or notes..." class="sfs-input pl-9">
                         </div>
-                        <div class="grid grid-cols-1 sm:flex sm:flex-wrap items-center gap-2.5 sm:gap-3">
+                        <div class="grid grid-cols-1 sm:flex sm:flex-wrap items-center gap-2.5 sm:gap-3 shrink-0">
                             <div class="flex items-center gap-2 w-full sm:w-auto">
                                 <label for="inventorySort" class="text-xs text-slate-400 font-medium whitespace-nowrap">Sort:</label>
                                 <select id="inventorySort" onchange="handleInventorySortChange()" class="sfs-select flex-1 sm:flex-none sm:w-40">
@@ -937,7 +948,7 @@
                     </div>
 
                     <!-- Asset Cards Grid -->
-                    <div id="inventoryGrid" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4"></div>
+                    <div id="inventoryGrid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4"></div>
                 </section>
 
                 <!-- =================================================
@@ -956,14 +967,14 @@
 
                     <!-- Search, Sort & Outcome Filters -->
                     <div class="sfs-panel p-3 sm:p-3.5 flex flex-col lg:flex-row gap-3 items-stretch lg:items-center justify-between">
-                        <div class="relative flex-1 lg:max-w-md">
+                        <div class="relative flex-1 min-w-0 lg:max-w-md">
                             <label for="flightSearch" class="sr-only">Search flight log</label>
                             <svg class="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
                                 <circle cx="11" cy="11" r="8"/><path stroke-linecap="round" d="M21 21l-4.35-4.35"/>
                             </svg>
                             <input id="flightSearch" type="text" placeholder="Search flight #, vehicle, payload, or notes..." class="sfs-input pl-9">
                         </div>
-                        <div class="grid grid-cols-1 sm:flex sm:flex-wrap items-center gap-2.5 sm:gap-3">
+                        <div class="grid grid-cols-1 sm:flex sm:flex-wrap items-center gap-2.5 sm:gap-3 shrink-0">
                             <div class="flex items-center gap-2 w-full sm:w-auto">
                                 <label for="flightSort" class="text-xs text-slate-400 font-medium whitespace-nowrap">Sort:</label>
                                 <select id="flightSort" onchange="handleFlightSortChange()" class="sfs-select flex-1 sm:flex-none sm:w-44">
@@ -1076,6 +1087,16 @@
                                     </div>
                                 </div>
                             </div>
+                            <!-- Vertical Focal-Point Slider (Shown when banner is set) -->
+                            <div id="bannerPosControl" class="hidden max-w-md pt-1 space-y-1.5">
+                                <div class="flex items-center justify-between gap-2 text-xs">
+                                    <label for="bannerPosSlider" class="font-medium text-slate-300">
+                                        Banner Vertical Position: <span id="bannerPosValue" class="font-mono text-sky-300">50%</span>
+                                    </label>
+                                    <button type="button" onclick="resetBannerPosition()" class="sfs-btn px-2.5 py-1 text-xs">Center (50%)</button>
+                                </div>
+                                <input id="bannerPosSlider" type="range" min="0" max="100" step="1" value="50" oninput="previewBannerPosition(this.value)" onchange="commitBannerPosition(this.value)" class="w-full cursor-pointer">
+                            </div>
                         </div>
                     </div>
 
@@ -1099,6 +1120,20 @@
                         <p class="text-xs text-slate-300 leading-relaxed">
                             Unofficial fan-made companion tool for Spaceflight Simulator. Not affiliated with Spaceflight Simulator. All data stays strictly in your browser.
                         </p>
+                        <div class="grid grid-cols-1 sm:flex sm:flex-wrap items-center gap-2.5 pt-2">
+                            <a href="https://forms.gle/4R5FN5vhe7ovC4Xu8" target="_blank" rel="noopener noreferrer" class="sfs-btn sfs-btn-active px-4 py-2 text-xs">
+                                <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" d="M8 10h8M8 14h5m-9 6l1.5-4.5A8.5 8.5 0 1112 20.5a8.4 8.4 0 01-3.5-.75L4 20z"/>
+                                </svg>
+                                <span>Send Feedback</span>
+                            </a>
+                            <a href="https://github.com/RagxDev/sfs_mission_control/issues" target="_blank" rel="noopener noreferrer" class="sfs-btn px-4 py-2 text-xs">
+                                <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v4m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/>
+                                </svg>
+                                <span>Report Issue on GitHub</span>
+                            </a>
+                        </div>
                     </div>
                 </section>
 
@@ -1556,7 +1591,8 @@
                 agency: {
                     name: agencyName,
                     logo: null,
-                    bannerImgId: null
+                    bannerImgId: null,
+                    bannerPositionY: 50
                 },
                 customCategories: [],
                 naming: getDefaultNaming(),
@@ -1677,14 +1713,51 @@
             }
         }
 
+        function getCategoryIconSvg(categoryName, sizeClass = 'w-10 h-10') {
+            const cat = String(categoryName || '').toLowerCase();
+            let paths = '';
+
+            if (/(rocket|launcher|booster|vehicle)/.test(cat)) {
+                // Sleek vertical rocket silhouette
+                paths = '<path d="M12 3c2.5 3 4 6.5 4 10.5L12 17l-4-3.5C8 9.5 9.5 6 12 3z"/><path d="M8 12.5L5 15.5l3-.5m8-2.5l3 3-3-.5M10.5 18.5L12 21l1.5-2.5"/>';
+            } else if (/(satellite|sat|relay|comm)/.test(cat)) {
+                // Central satellite body with symmetrical solar arrays and bottom dish
+                paths = '<rect x="9" y="7" width="6" height="8" rx="1"/><rect x="2" y="8" width="5" height="6" rx="0.5"/><rect x="17" y="8" width="5" height="6" rx="0.5"/><path d="M7 11h2M15 11h2M12 15v3M9.5 18.5a3.5 3.5 0 0 0 5 0"/>';
+            } else if (/(lander|descent|lunar)/.test(cat)) {
+                // Descent/ascent lander module with angled landing struts and footpads
+                paths = '<path d="M8 5h8l2 5H6l2-5z"/><rect x="7" y="10" width="10" height="4" rx="0.5"/><path d="M8 14l-3 5M16 14l3 5M3.5 19h3M17.5 19h3M10.5 14l1.5 3 1.5-3"/>';
+            } else if (/(rover|buggy|crawler)/.test(cat)) {
+                // Planetary rover chassis with 3 wheels, camera mast, and rear dish
+                paths = '<rect x="5" y="12" width="14" height="4" rx="1"/><circle cx="6.5" cy="18.5" r="1.75"/><circle cx="12" cy="18.5" r="1.75"/><circle cx="17.5" cy="18.5" r="1.75"/><path d="M16 12V7.5h2.5V10H16M8 12V9M6 7.5a2.8 2.8 0 0 0 4 0"/>';
+            } else if (/(station|orbital|habitat)/.test(cat)) {
+                // Modular space station with central truss, hub, docking nodes, and twin solar wings
+                paths = '<path d="M3 12h18"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M12 5.5V9M12 15v3.5M10.5 5.5h3M10.5 18.5h3"/><rect x="3.5" y="5" width="3" height="14" rx="0.5"/><rect x="17.5" y="5" width="3" height="14" rx="0.5"/>';
+            } else if (/(probe|telescope|deep space)/.test(cat)) {
+                // Deep-space dish probe with high-gain parabolic antenna and magnetometer boom
+                paths = '<path d="M5 7.5a7 7 0 0 0 14 0M5 7.5h14M12 7.5V4"/><circle cx="12" cy="3.5" r="0.75"/><rect x="9.5" y="13.5" width="5" height="4" rx="0.5"/><path d="M14.5 15.5l5 3.5M9.5 15.5l-4 3"/>';
+            } else if (/(base|outpost|colony|dome)/.test(cat)) {
+                // Surface habitat dome with airlock and comms antenna on ground line
+                paths = '<path d="M2.5 19h19M5 19a7 7 0 0 1 14 0"/><rect x="10" y="14" width="4" height="5" rx="0.5"/><path d="M17 13.5V8M15.5 8h3"/>';
+            } else if (/(capsule|crew|shuttle|plane|spaceplane)/.test(cat)) {
+                // Crewed spacecraft / delta-wing orbiter silhouette
+                paths = '<path d="M12 3l2.5 5v6.5L19 18v1.5h-4.5L12 18l-2.5 1.5H5V18l4.5-3.5V8L12 3zM12 8v4"/>';
+            } else {
+                // Isometric hexagonal spacecraft module fallback for custom categories
+                paths = '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3zM12 12l8-4.5M12 12v9M12 12L4 7.5"/>';
+            }
+
+            return `<svg class="${escapeHtml(sizeClass)}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true">${paths}</svg>`;
+        }
+
         // =========================================================
-        // INDEXEDDB IMAGE STORAGE & CLEANUP
+        // INDEXEDDB IMAGE STORAGE
         // =========================================================
         let idbPromise = null;
+
         function openImageDB() {
             if (idbPromise) return idbPromise;
             idbPromise = new Promise((resolve, reject) => {
-                if (!window.indexedDB) return reject(new Error('IndexedDB unavailable'));
+                if (!window.indexedDB) return reject(new Error('IndexedDB not supported'));
                 const req = indexedDB.open(IDB_NAME, 1);
                 req.onupgradeneeded = () => {
                     const db = req.result;
@@ -1907,7 +1980,8 @@
             const base = createFreshState(raw?.agency?.name || 'My Space Agency');
             const s = Object.assign(base, raw || {});
             s.schemaVersion = SCHEMA_VERSION;
-            s.agency = Object.assign({ name: 'My Space Agency', logo: null, bannerImgId: null }, s.agency || {});
+            s.agency = Object.assign({ name: 'My Space Agency', logo: null, bannerImgId: null, bannerPositionY: 50 }, s.agency || {});
+            s.agency.bannerPositionY = clampInt(s.agency.bannerPositionY, 0, 100, 50);
             s.naming = Object.assign(getDefaultNaming(), s.naming || {});
             s.customCategories = Array.isArray(s.customCategories) ? s.customCategories : [];
             s.machines = Array.isArray(s.machines) ? s.machines : [];
@@ -2252,8 +2326,10 @@
             document.getElementById('overviewHeroCompanyName').textContent = name;
             const heroImg = document.getElementById('overviewHeroImg');
             const bannerUrl = state.agency.bannerImgId ? imageCache.get(state.agency.bannerImgId) : null;
+            const bannerPosY = clampInt(state.agency.bannerPositionY, 0, 100, 50);
             if (bannerUrl) {
                 heroImg.src = bannerUrl;
+                heroImg.style.objectPosition = `center ${bannerPosY}%`;
                 heroImg.classList.remove('hidden');
             } else {
                 heroImg.src = '';
@@ -2475,7 +2551,7 @@
 
             const grid = document.getElementById('inventoryGrid');
             if (!items.length) {
-                grid.innerHTML = `<div class="sfs-panel p-8 text-center text-sm text-slate-400 md:col-span-2 xl:col-span-3">No space machines match the current filter. Click <strong>+ Add Machine</strong> to register one.</div>`;
+                grid.innerHTML = `<div class="sfs-panel p-8 text-center text-sm text-slate-400 col-span-full">No space machines match the current filter. Click <strong>+ Add Machine</strong> to register one.</div>`;
                 return;
             }
 
@@ -2484,15 +2560,16 @@
                 const imgUrl = m.imgId ? imageCache.get(m.imgId) : null;
                 const isCollapsed = expandedCardDetails[m.id] === false;
 
-                // Taller image banner
+                // Locked 4:5 vertical portrait container (edge-to-edge, uncropped object-contain)
                 const bannerHtml = imgUrl
-                    ? `<button type="button" data-action="lightbox-machine" data-id="${escapeHtml(m.id)}" class="relative w-full h-48 sm:h-52 bg-[#0b0e14] overflow-hidden border-b border-[#253042] block text-left" aria-label="View full image of ${escapeHtml(m.name)}">
-                           <img src="${escapeHtml(imgUrl)}" alt="${escapeHtml(m.name)}" class="w-full h-full object-cover">
+                    ? `<button type="button" data-action="lightbox-machine" data-id="${escapeHtml(m.id)}" class="sfs-card-media-4-5 relative bg-[#0b0e14] overflow-hidden border-b border-[#253042] flex items-center justify-center text-left" aria-label="View full image of ${escapeHtml(m.name)}">
+                           <img src="${escapeHtml(imgUrl)}" alt="${escapeHtml(m.name)}" class="w-full h-full object-contain">
                            <span class="absolute bottom-2 right-2 px-2 py-0.5 rounded bg-black/60 text-xs font-semibold text-white">${escapeHtml(m.category)}</span>
                        </button>`
-                    : `<div class="px-4 py-3 border-b border-[#253042] bg-[#0e131b]/70 flex items-center justify-between text-xs text-slate-400">
-                           <span class="uppercase tracking-wider font-semibold">${escapeHtml(m.category)}</span>
-                           <span>${m.category !== 'Rockets' ? escapeHtml(getBodyName(m.body)) : 'Launch Vehicle'}</span>
+                    : `<div class="sfs-card-media-4-5 relative bg-[#0b0e14] overflow-hidden border-b border-[#253042] flex flex-col items-center justify-center gap-2 text-center text-slate-400 select-none">
+                           ${getCategoryIconSvg(m.category, 'w-10 h-10 text-slate-400 opacity-75')}
+                           <div class="text-xs uppercase tracking-wider font-semibold text-slate-300">${escapeHtml(m.category)}</div>
+                           <div class="text-xs text-slate-400 px-3">${m.category !== 'Rockets' ? escapeHtml(getBodyName(m.body)) : 'Launch Vehicle'}</div>
                        </div>`;
 
                 // Meta block by category
@@ -2699,10 +2776,18 @@
 
             const bannerPrev = document.getElementById('settingsBannerPreview');
             const bannerUrl = state.agency.bannerImgId ? imageCache.get(state.agency.bannerImgId) : null;
+            const bannerPosY = clampInt(state.agency.bannerPositionY, 0, 100, 50);
+            const bannerPosControl = document.getElementById('bannerPosControl');
+            const bannerPosSlider = document.getElementById('bannerPosSlider');
+            const bannerPosValue = document.getElementById('bannerPosValue');
             if (bannerUrl) {
-                bannerPrev.innerHTML = `<img src="${escapeHtml(bannerUrl)}" alt="Overview banner" class="w-full h-full object-cover">`;
+                bannerPrev.innerHTML = `<img src="${escapeHtml(bannerUrl)}" alt="Overview banner" class="w-full h-full object-cover" style="object-position: center ${bannerPosY}%;">`;
+                if (bannerPosControl) bannerPosControl.classList.remove('hidden');
+                if (bannerPosSlider) bannerPosSlider.value = bannerPosY;
+                if (bannerPosValue) bannerPosValue.textContent = `${bannerPosY}%`;
             } else {
                 bannerPrev.innerHTML = `<span>No banner uploaded</span>`;
+                if (bannerPosControl) bannerPosControl.classList.add('hidden');
             }
 
             // Naming Tables
@@ -2834,16 +2919,53 @@
         async function removeAgencyBanner() {
             const oldId = state.agency.bannerImgId;
             if (!oldId) return;
+            const prevPos = state.agency.bannerPositionY;
             state.agency.bannerImgId = null;
+            state.agency.bannerPositionY = 50;
             const res = persistState();
             if (!res.ok) {
                 state.agency.bannerImgId = oldId;
+                state.agency.bannerPositionY = prevPos;
                 showToast(res.reason, 'error');
                 return;
             }
             await deleteImageFromIDB(oldId);
             renderAll();
             showToast('Overview banner removed.');
+        }
+
+        function previewBannerPosition(val) {
+            const pos = clampInt(val, 0, 100, 50);
+            const posValue = document.getElementById('bannerPosValue');
+            if (posValue) posValue.textContent = `${pos}%`;
+            const previewImg = document.querySelector('#settingsBannerPreview img');
+            if (previewImg) previewImg.style.objectPosition = `center ${pos}%`;
+            const heroImg = document.getElementById('overviewHeroImg');
+            if (heroImg && !heroImg.classList.contains('hidden')) {
+                heroImg.style.objectPosition = `center ${pos}%`;
+            }
+        }
+
+        function commitBannerPosition(val) {
+            const pos = clampInt(val, 0, 100, 50);
+            const prev = state.agency.bannerPositionY;
+            state.agency.bannerPositionY = pos;
+            const res = persistState();
+            if (!res.ok) {
+                state.agency.bannerPositionY = prev;
+                const slider = document.getElementById('bannerPosSlider');
+                if (slider) slider.value = prev;
+                previewBannerPosition(prev);
+                showToast(res.reason, 'error');
+                return;
+            }
+            previewBannerPosition(pos);
+        }
+
+        function resetBannerPosition() {
+            const slider = document.getElementById('bannerPosSlider');
+            if (slider) slider.value = 50;
+            commitBannerPosition(50);
         }
 
         // =========================================================
@@ -3574,6 +3696,7 @@
             if (isSafeId(parsed.agency?.bannerImgId) && validImgIds.has(parsed.agency.bannerImgId)) {
                 newState.agency.bannerImgId = parsed.agency.bannerImgId;
             }
+            newState.agency.bannerPositionY = clampInt(parsed.agency?.bannerPositionY, 0, 100, 50);
             if (Array.isArray(parsed.customCategories)) {
                 newState.customCategories = parsed.customCategories
                     .filter(c => typeof c === 'string' && c.trim() && !CORE_CATEGORIES.includes(c.trim()))
