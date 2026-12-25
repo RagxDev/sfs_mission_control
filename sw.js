@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sfs-mission-control-v2';
+const CACHE_NAME = 'sfs-mission-control-v2.1';
 const APP_SHELL = [
   './',
   './index.html',
