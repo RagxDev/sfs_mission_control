@@ -2017,394 +2017,404 @@
         // =========================================================
         // IMAGE COMPRESSION & FORMAT VALIDATION
         // =========================================================
-        function compressImageFile(file, maxW, maxH, quality = 0.82) {
+        function formatBytes(bytes) {
+            if (!bytes || bytes < 1024) return `${Math.max(0, Math.round(bytes || 0))} B`;
+            if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+            return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+        }
+
+        function estimateDataUrlBytes(dataUrl) {
+            const commaIdx = dataUrl.indexOf(',');
+            const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+            const padding = base64.endsWith('==') ? 2 : (base64.endsWith('=') ? 1 : 0);
+            return Math.max(0, Math.floor((base64.length * 3) / 4) - padding);
+        }
+
+        function readFileAsDataUrl(file) {
             return new Promise((resolve, reject) => {
-                const nameLower = (file.name || '').toLowerCase();
-                if (nameLower.endsWith('.heic') || nameLower.endsWith('.heif') || file.type === 'image/heic' || file.type === 'image/heif') {
-                    return reject(new Error('HEIC_UNSUPPORTED'));
-                }
                 const reader = new FileReader();
                 reader.onerror = () => reject(new Error('DECODE_FAILED'));
-                reader.onload = () => {
-                    const img = new Image();
-                    img.onerror = () => reject(new Error('DECODE_FAILED'));
-                    img.onload = () => {
-                        let w = img.naturalWidth || img.width;
-                        let h = img.naturalHeight || img.height;
-                        if (!w || !h) return reject(new Error('DECODE_FAILED'));
-                        const ratio = Math.min(1, maxW / w, maxH / h);
-                        w = Math.max(1, Math.round(w * ratio));
-                        h = Math.max(1, Math.round(h * ratio));
-                        const canvas = document.createElement('canvas');
-                        canvas.width = w;
-                        canvas.height = h;
-                        const ctx = canvas.getContext('2d');
-                        ctx.drawImage(img, 0, 0, w, h);
-                        const mime = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
-                        resolve(canvas.toDataURL(mime, quality));
-                    };
-                    img.src = reader.result;
-                };
+                reader.onload = () => resolve(reader.result);
                 reader.readAsDataURL(file);
             });
         }
 
+        function compressImageFile(file, maxDim = 1200, quality = 0.82) {
+            return new Promise((resolve, reject) => {
+                if (!file || (file.type && !file.type.startsWith('image/'))) {
+                    return reject(new Error('DECODE_FAILED'));
+                }
+                const nameLower = (file.name || '').toLowerCase();
+                if (nameLower.endsWith('.heic') || nameLower.endsWith('.heif') || file.type === 'image/heic' || file.type === 'image/heif') {
+                    return reject(new Error('HEIC_UNSUPPORTED'));
+                }
+
+                const objUrl = URL.createObjectURL(file);
+                const img = new Image();
+
+                const cleanup = () => {
+                    try { URL.revokeObjectURL(objUrl); } catch { /* ignore */ }
+                };
+
+                img.onerror = () => {
+                    cleanup();
+                    reject(new Error('DECODE_FAILED'));
+                };
+
+                img.onload = async () => {
+                    try {
+                        const origW = img.naturalWidth || img.width;
+                        const origH = img.naturalHeight || img.height;
+                        if (!origW || !origH) {
+                            cleanup();
+                            return reject(new Error('DECODE_FAILED'));
+                        }
+
+                        const withinBounds = origW <= maxDim && origH <= maxDim;
+                        const scale = withinBounds ? 1 : Math.min(maxDim / origW, maxDim / origH);
+                        const targetW = Math.max(1, Math.round(origW * scale));
+                        const targetH = Math.max(1, Math.round(origH * scale));
+
+                        const canvas = document.createElement('canvas');
+                        canvas.width = targetW;
+                        canvas.height = targetH;
+                        const ctx = canvas.getContext('2d');
+                        ctx.drawImage(img, 0, 0, targetW, targetH);
+
+                        // Prefer WebP (preserves transparency & high compression); fallback to JPEG on #0b0e14
+                        let dataUrl = canvas.toDataURL('image/webp', quality);
+                        if (!dataUrl || !dataUrl.startsWith('data:image/webp')) {
+                            ctx.fillStyle = '#0b0e14';
+                            ctx.fillRect(0, 0, targetW, targetH);
+                            ctx.drawImage(img, 0, 0, targetW, targetH);
+                            dataUrl = canvas.toDataURL('image/jpeg', quality);
+                        }
+
+                        let finalBytes = estimateDataUrlBytes(dataUrl);
+                        const originalBytes = file.size || finalBytes;
+
+                        // Smart size check: keep original if already within max dimensions and smaller
+                        if (withinBounds && file.size > 0 && file.size <= finalBytes) {
+                            const origDataUrl = await readFileAsDataUrl(file);
+                            dataUrl = origDataUrl;
+                            finalBytes = file.size;
+                        }
+
+                        cleanup();
+                        resolve({ dataUrl, originalBytes, finalBytes });
+                    } catch {
+                        cleanup();
+                        reject(new Error('DECODE_FAILED'));
+                    }
+                };
+
+                img.src = objUrl;
+            });
+        }
+
         function handleImageDecodeError(err) {
-            if (err && (err.message === 'HEIC_UNSUPPORTED' || err.message === 'DECODE_FAILED')) {
-                showToast('Could not decode this image format (e.g. HEIC). Please convert it to JPG or PNG and try again.', 'error');
+            if (err && err.message === 'HEIC_UNSUPPORTED') {
+                showToast('HEIC/HEIF images are not supported by this browser. Please convert to PNG, JPG, or WebP first.', 'error');
             } else {
-                showToast('Failed to process image. Please try a JPG or PNG file.', 'error');
+                showToast('Could not read that image file. Try a standard PNG, JPG, or WebP image.', 'error');
             }
         }
 
         // =========================================================
-        // TOASTS (WITH 6-SECOND TARGETED UNDO)
+        // TOASTS, OVERLAY STACK & MODAL HELPERS
         // =========================================================
-        function showToast(message, type = 'success', undoAction = null) {
+        function showToast(message, type = 'success') {
             const container = document.getElementById('toastContainer');
+            if (!container) return;
             const toast = document.createElement('div');
-            let borderCol = 'border-emerald-500/40';
-            let textCol = 'text-emerald-200';
-            if (type === 'error') { borderCol = 'border-rose-500/50'; textCol = 'text-rose-200'; }
-            else if (type === 'warning') { borderCol = 'border-amber-500/50'; textCol = 'text-amber-200'; }
-            else if (type === 'info') { borderCol = 'border-sky-500/45'; textCol = 'text-sky-200'; }
-
-            toast.className = `pointer-events-auto sfs-panel ${borderCol} px-4 py-3 text-xs sm:text-sm ${textCol} flex items-center justify-between gap-3 max-w-md`;
-            const msgSpan = document.createElement('span');
-            msgSpan.textContent = message;
-            msgSpan.className = 'leading-snug';
-            toast.appendChild(msgSpan);
-
-            let dismissed = false;
-            const removeToast = () => {
-                if (dismissed) return;
-                dismissed = true;
-                toast.remove();
+            const styles = {
+                success: 'border-emerald-500/40 bg-[#121c1d] text-emerald-200',
+                error: 'border-rose-500/45 bg-[#201218] text-rose-200',
+                info: 'border-sky-500/40 bg-[#121a26] text-sky-200'
             };
-
-            if (typeof undoAction === 'function') {
-                const undoBtn = document.createElement('button');
-                undoBtn.type = 'button';
-                undoBtn.className = 'sfs-btn sfs-btn-active px-3 py-1 text-xs shrink-0';
-                undoBtn.textContent = 'Undo';
-                undoBtn.addEventListener('click', () => {
-                    undoAction();
-                    removeToast();
-                });
-                toast.appendChild(undoBtn);
-            }
-
+            toast.className = `pointer-events-auto sfs-panel px-4 py-3 text-xs sm:text-sm font-medium border ${styles[type] || styles.info} flex items-center justify-between gap-3 max-w-sm`;
+            toast.innerHTML = `<span class="break-words">${escapeHtml(message)}</span><button type="button" class="text-slate-400 hover:text-white text-base leading-none shrink-0" aria-label="Dismiss">&times;</button>`;
+            toast.querySelector('button').onclick = () => toast.remove();
             container.appendChild(toast);
-            setTimeout(removeToast, undoAction ? 6000 : 3800);
-        }
-
-        // =========================================================
-        // ACCESSIBLE OVERLAY STACK, FOCUS TRAP & ESCAPE HANDLING
-        // =========================================================
-        function getFocusableElements(container) {
-            return Array.from(container.querySelectorAll(
-                'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-            )).filter(el => el.offsetParent !== null);
+            setTimeout(() => {
+                if (toast.parentNode) toast.remove();
+            }, type === 'error' ? 5500 : 3800);
         }
 
         function pushOverlay(id, closeFn) {
-            const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-            overlayStack = overlayStack.filter(o => o.id !== id);
-            overlayStack.push({ id, closeFn, trigger });
-            const el = document.getElementById(id);
-            if (el) {
-                const focusables = getFocusableElements(el);
-                if (focusables.length) setTimeout(() => focusables[0].focus(), 30);
-            }
+            overlayStack = overlayStack.filter(item => item.id !== id);
+            overlayStack.push({ id, closeFn });
         }
 
         function popOverlay(id) {
-            const idx = overlayStack.findIndex(o => o.id === id);
-            if (idx === -1) return;
-            const [entry] = overlayStack.splice(idx, 1);
-            if (entry && entry.trigger && document.body.contains(entry.trigger)) {
-                entry.trigger.focus();
+            overlayStack = overlayStack.filter(item => item.id !== id);
+        }
+
+        function openConfirmModal({ title, message, confirmLabel = 'Confirm', isDanger = true, onConfirm }) {
+            document.getElementById('confirmTitle').textContent = title || 'Confirm Action';
+            document.getElementById('confirmMessage').textContent = message || '';
+            const btn = document.getElementById('confirmActionBtn');
+            btn.textContent = confirmLabel;
+            btn.className = `sfs-btn ${isDanger ? 'sfs-btn-danger' : 'sfs-btn-active'} px-4 py-2 text-xs`;
+            confirmCallback = onConfirm;
+            document.getElementById('confirmModal').classList.remove('hidden');
+            pushOverlay('confirmModal', closeConfirmModal);
+        }
+
+        function closeConfirmModal() {
+            document.getElementById('confirmModal').classList.add('hidden');
+            confirmCallback = null;
+            popOverlay('confirmModal');
+        }
+
+        function openLightbox(src, title = 'Image Preview') {
+            if (!src) return;
+            document.getElementById('lightboxTitle').textContent = title;
+            document.getElementById('lightboxImg').src = src;
+            document.getElementById('imageLightbox').classList.remove('hidden');
+            pushOverlay('imageLightbox', closeLightbox);
+        }
+
+        function closeLightbox() {
+            document.getElementById('imageLightbox').classList.add('hidden');
+            document.getElementById('lightboxImg').src = '';
+            popOverlay('imageLightbox');
+        }
+
+        // =========================================================
+        // NAVIGATION & SIDEBAR
+        // =========================================================
+        function isDesktopViewport() {
+            return window.innerWidth >= 1024;
+        }
+
+        function syncHeaderBrandWithSidebar() {
+            const sidebar = document.getElementById('sidebar');
+            const brandText = document.getElementById('headerBrandText');
+            const btn = document.getElementById('mobileMenuBtn');
+            if (!sidebar || !brandText || !btn) return;
+            if (isDesktopViewport()) {
+                const collapsed = sidebar.classList.contains('sidebar-collapsed');
+                brandText.classList.toggle('header-brand-collapsed', collapsed);
+                btn.setAttribute('aria-expanded', String(!collapsed));
+            } else {
+                const open = !sidebar.classList.contains('-translate-x-full');
+                brandText.classList.remove('header-brand-collapsed');
+                btn.setAttribute('aria-expanded', String(open));
             }
         }
 
-        document.addEventListener('keydown', (e) => {
-            if (e.key === 'Escape') {
-                if (overlayStack.length > 0) {
-                    e.preventDefault();
-                    const top = overlayStack[overlayStack.length - 1];
-                    top.closeFn();
-                    return;
+        function toggleMobileSidebar(forceOpen) {
+            const sidebar = document.getElementById('sidebar');
+            const overlay = document.getElementById('mobileSidebarOverlay');
+            if (!sidebar || !overlay) return;
+
+            if (isDesktopViewport()) {
+                if (typeof forceOpen === 'boolean') {
+                    sidebar.classList.toggle('sidebar-collapsed', !forceOpen);
+                } else {
+                    sidebar.classList.toggle('sidebar-collapsed');
                 }
-                const sb = document.getElementById('sidebar');
-                if (window.innerWidth < 1024 && sb && !sb.classList.contains('-translate-x-full')) {
-                    toggleMobileSidebar(false);
-                }
+                overlay.classList.add('hidden');
+                syncHeaderBrandWithSidebar();
                 return;
             }
-            if (e.key === 'Tab' && overlayStack.length > 0) {
-                const top = overlayStack[overlayStack.length - 1];
-                const el = document.getElementById(top.id);
-                if (!el) return;
-                const focusables = getFocusableElements(el);
-                if (!focusables.length) return;
-                const first = focusables[0];
-                const last = focusables[focusables.length - 1];
-                if (e.shiftKey && document.activeElement === first) {
-                    e.preventDefault();
-                    last.focus();
-                } else if (!e.shiftKey && document.activeElement === last) {
-                    e.preventDefault();
-                    first.focus();
-                }
-            }
-        });
 
-        // =========================================================
-        // NAVIGATION, HASH ROUTING & SIDEBAR / HEADER BRAND COLLAPSE
-        // =========================================================
-        function syncHeaderBrandForViewport() {
-            const sb = document.getElementById('sidebar');
-            const brandText = document.getElementById('headerBrandText');
-            if (!sb || !brandText) return;
-            const shouldCollapse = window.innerWidth >= 1024
-                ? sb.classList.contains('sidebar-collapsed')
-                : sb.classList.contains('-translate-x-full');
-            brandText.classList.toggle('header-brand-collapsed', shouldCollapse);
+            const currentlyOpen = !sidebar.classList.contains('-translate-x-full');
+            const nextOpen = typeof forceOpen === 'boolean' ? forceOpen : !currentlyOpen;
+            sidebar.classList.toggle('-translate-x-full', !nextOpen);
+            overlay.classList.toggle('hidden', !nextOpen);
+            syncHeaderBrandWithSidebar();
         }
 
-        function toggleMobileSidebar(force) {
-            const sb = document.getElementById('sidebar');
-            const ov = document.getElementById('mobileSidebarOverlay');
-            const btn = document.getElementById('mobileMenuBtn');
-            const open = force !== undefined ? force : sb.classList.contains('-translate-x-full');
-            if (open) {
-                sb.classList.remove('-translate-x-full');
-                ov.classList.remove('hidden');
-            } else {
-                sb.classList.add('-translate-x-full');
-                ov.classList.add('hidden');
-            }
-            btn.setAttribute('aria-expanded', String(open));
-            syncHeaderBrandForViewport();
-        }
-
-        function toggleSidebar() {
-            if (window.innerWidth >= 1024) {
-                const sb = document.getElementById('sidebar');
-                sb.classList.toggle('sidebar-collapsed');
-                const expanded = !sb.classList.contains('sidebar-collapsed');
-                document.getElementById('mobileMenuBtn').setAttribute('aria-expanded', String(expanded));
-                syncHeaderBrandForViewport();
-            } else {
-                toggleMobileSidebar();
-            }
-        }
-        document.getElementById('mobileMenuBtn').addEventListener('click', toggleSidebar);
-        window.addEventListener('resize', syncHeaderBrandForViewport);
-
-        function parseHashTab() {
-            const h = (window.location.hash || '').replace('#', '').toLowerCase();
-            return VALID_TABS.includes(h) ? h : 'overview';
-        }
-
-        function switchTab(tab, updateHash = true) {
+        function switchTab(tab) {
             if (!VALID_TABS.includes(tab)) tab = 'overview';
             activeTab = tab;
+
             VALID_TABS.forEach(t => {
                 const view = document.getElementById('view-' + t);
                 const nav = document.getElementById('nav-' + t);
                 if (view) view.classList.toggle('hidden', t !== tab);
-                if (nav) {
-                    nav.classList.toggle('sfs-btn-active', t === tab);
-                    if (t === tab) nav.setAttribute('aria-current', 'page');
-                    else nav.removeAttribute('aria-current');
-                }
+                if (nav) nav.classList.toggle('sfs-btn-active', t === tab);
             });
-            if (updateHash && window.location.hash !== '#' + tab) {
-                window.location.hash = '#' + tab;
-            }
-            if (window.innerWidth < 1024) toggleMobileSidebar(false);
-            renderActiveView(tab);
-        }
 
-        window.addEventListener('hashchange', () => {
-            const t = parseHashTab();
-            if (t !== activeTab) switchTab(t, false);
-        });
+            if (!isDesktopViewport()) {
+                toggleMobileSidebar(false);
+            }
+
+            if (tab === 'overview') renderOverview();
+            if (tab === 'inventory') renderInventory();
+            if (tab === 'flights') renderFlightLog();
+            if (tab === 'settings') renderSettings();
+        }
 
         function goToStations() {
             activeInventoryCategory = 'Stations';
             switchTab('inventory');
         }
 
-        function renderActiveView(tab) {
-            if (tab === 'overview') renderOverview();
-            else if (tab === 'inventory') renderInventory();
-            else if (tab === 'flights') renderFlightLog();
-            else if (tab === 'settings') renderSettings();
-        }
-
-        function renderAll() {
-            renderHeader();
-            updateBackupStatusUI();
-            renderActiveView(activeTab);
-        }
-
         // =========================================================
-        // DATA HELPERS (ROCKET STATS & FLIGHT DISPLAY RESOLUTION)
+        // HEADER, BACKUP STATUS & STORAGE ESTIMATE
         // =========================================================
-        function resolveFlightRocketName(flight) {
-            const m = state.machines.find(x => x.id === flight.rocketId);
-            return m ? m.name : (flight.rocketFallbackName || 'Deleted Vehicle');
-        }
-
-        function resolveFlightObjective(flight) {
-            if (flight.objectiveType === 'asset') {
-                const m = state.machines.find(x => x.id === flight.assetId);
-                return m ? m.name : (flight.assetFallbackName || flight.objectiveText || 'Payload');
-            }
-            if (flight.objectiveType === 'station') {
-                const st = state.machines.find(x => x.id === flight.stationId);
-                const stName = st ? st.name : (flight.stationFallbackName || 'Station');
-                return `${stName} / ${flight.stationModule || 'MODULE'}`;
-            }
-            if (flight.objectiveType === 'test') return `Test-${flight.seqNumber || 1}`;
-            if (flight.objectiveType === 'crew') return `Crew-${flight.seqNumber || 1}`;
-            return flight.objectiveText || 'Custom Mission';
-        }
-
-        function getRocketStats(rocketId) {
-            const flights = state.flights.filter(f => f.rocketId === rocketId);
-            const known = flights.filter(f => f.outcome !== 'Unknown');
-            const success = known.filter(f => f.outcome === 'Success').length;
-            const partial = known.filter(f => f.outcome === 'Partial Failure').length;
-            const failure = known.filter(f => f.outcome === 'Failure').length;
-            const rate = known.length ? Math.round((success / known.length) * 100) : null;
-            return { total: flights.length, known: known.length, success, partial, failure, rate };
-        }
-
-        // =========================================================
-        // RENDER: HEADER & BACKUP STATUS
-        // =========================================================
-        function renderHeader() {
+        function renderAgencyBranding() {
             const name = state.agency.name || 'My Space Agency';
             document.getElementById('headerCompanyName').textContent = name;
-            const logoBox = document.getElementById('headerLogoContainer');
-            if (state.agency.logo) {
-                logoBox.innerHTML = `<img src="${escapeHtml(state.agency.logo)}" alt="${escapeHtml(name)} logo" class="w-full h-full object-cover">`;
-            } else {
-                logoBox.textContent = getInitials(name);
-            }
-        }
+            document.getElementById('overviewHeroCompanyName').textContent = name;
 
-        function formatLastBackup() {
-            const ts = state.meta?.lastBackupAt;
-            if (!ts) return 'Last backup: never';
-            const days = Math.floor((Date.now() - ts) / (1000 * 60 * 60 * 24));
-            if (days <= 0) return 'Last backup: today';
-            if (days === 1) return 'Last backup: 1 day ago';
-            return `Last backup: ${days} days ago`;
+            const logoHtml = state.agency.logo
+                ? `<img src="${escapeHtml(state.agency.logo)}" alt="${escapeHtml(name)} logo" class="w-full h-full object-cover">`
+                : `<span>${escapeHtml(getInitials(name))}</span>`;
+            document.getElementById('headerLogoContainer').innerHTML = logoHtml;
+            document.getElementById('settingsLogoPreview').innerHTML = logoHtml;
+
+            const bannerImgEl = document.getElementById('overviewHeroImg');
+            const bannerPreviewEl = document.getElementById('settingsBannerPreview');
+            const posControl = document.getElementById('bannerPosControl');
+            const posY = clampInt(state.agency.bannerPositionY, 0, 100, 50);
+            const bannerData = state.agency.bannerImgId ? imageCache.get(state.agency.bannerImgId) : null;
+
+            if (bannerData) {
+                bannerImgEl.src = bannerData;
+                bannerImgEl.style.objectPosition = `center ${posY}%`;
+                bannerImgEl.classList.remove('hidden');
+                bannerPreviewEl.innerHTML = `<img src="${escapeHtml(bannerData)}" alt="Agency banner preview" class="w-full h-full object-cover" style="object-position: center ${posY}%;">`;
+                if (posControl) {
+                    posControl.classList.remove('hidden');
+                    document.getElementById('bannerPosSlider').value = String(posY);
+                    document.getElementById('bannerPosValue').textContent = `${posY}%`;
+                }
+            } else {
+                bannerImgEl.src = '';
+                bannerImgEl.classList.add('hidden');
+                bannerPreviewEl.innerHTML = '<span>No banner uploaded</span>';
+                if (posControl) posControl.classList.add('hidden');
+            }
         }
 
         function updateBackupStatusUI() {
-            const label = formatLastBackup();
-            const sb = document.getElementById('sidebarBackupStatus');
-            const st = document.getElementById('settingsBackupStatus');
-            if (sb) sb.textContent = label;
-            if (st) st.textContent = label;
+            const last = state.meta?.lastBackupAt;
+            const text = last ? `Last backup: ${new Date(last).toLocaleDateString()}` : 'Last backup: never';
+            const side = document.getElementById('sidebarBackupStatus');
+            const sett = document.getElementById('settingsBackupStatus');
+            if (side) side.textContent = text;
+            if (sett) sett.textContent = text;
+        }
+
+        async function updateStorageEstimate() {
+            const el = document.getElementById('settingsStorageEstimate');
+            if (!el) return;
+            let mainBytes = 0;
+            try {
+                const raw = localStorage.getItem(STORAGE_KEY) || '';
+                mainBytes = new Blob([raw]).size;
+            } catch { /* ignore */ }
+            const imgBytes = await getIDBTotalBytes();
+            const mainKB = (mainBytes / 1024).toFixed(1);
+            const imgMB = (imgBytes / (1024 * 1024)).toFixed(2);
+            el.textContent = `Main data: ${mainKB} KB of ~5 MB · Images: ${imgMB} MB`;
         }
 
         // =========================================================
-        // RENDER: OVERVIEW & INLINE SVG CHARTS
+        // OVERVIEW RENDERING & SVG ANALYTICS
         // =========================================================
-        function renderOverview() {
-            // Demo banner
-            document.getElementById('demoModeBanner').classList.toggle('hidden', !state.isDemo);
+        function getRocketStats(rocketId) {
+            const flights = state.flights.filter(f => f.rocketId === rocketId);
+            const total = flights.length;
+            const success = flights.filter(f => f.outcome === 'Success').length;
+            const partial = flights.filter(f => f.outcome === 'Partial Failure').length;
+            const failure = flights.filter(f => f.outcome === 'Failure').length;
+            const rate = total ? Math.round((success / total) * 100) : null;
+            return { total, success, partial, failure, rate };
+        }
 
-            // Hero Banner
-            const name = state.agency.name || 'My Space Agency';
-            document.getElementById('overviewHeroCompanyName').textContent = name;
-            const heroImg = document.getElementById('overviewHeroImg');
-            const bannerUrl = state.agency.bannerImgId ? imageCache.get(state.agency.bannerImgId) : null;
-            const bannerPosY = clampInt(state.agency.bannerPositionY, 0, 100, 50);
-            if (bannerUrl) {
-                heroImg.src = bannerUrl;
-                heroImg.style.objectPosition = `center ${bannerPosY}%`;
-                heroImg.classList.remove('hidden');
-            } else {
-                heroImg.src = '';
-                heroImg.classList.add('hidden');
+        function getFlightRocketName(flight) {
+            if (flight.rocketId) {
+                const m = state.machines.find(x => x.id === flight.rocketId);
+                if (m) return m.name;
             }
+            return flight.rocketFallbackName || 'Unknown Vehicle';
+        }
+
+        function getFlightObjectiveLabel(flight) {
+            if (flight.objectiveType === 'asset' && flight.assetId) {
+                const m = state.machines.find(x => x.id === flight.assetId);
+                if (m) return m.name;
+                return flight.assetFallbackName || flight.objectiveText || 'Payload';
+            }
+            if (flight.objectiveType === 'station') {
+                const st = flight.stationId ? state.machines.find(x => x.id === flight.stationId) : null;
+                const stName = st ? st.name : (flight.stationFallbackName || 'Station');
+                return flight.stationModule ? `${stName} / ${flight.stationModule}` : stName;
+            }
+            if (flight.objectiveType === 'test') return `Test-${flight.seqNumber || 1}`;
+            if (flight.objectiveType === 'crew') return `Crew-${flight.seqNumber || 1}`;
+            return flight.objectiveText || 'Mission';
+        }
+
+        function renderOverview() {
+            const demoBanner = document.getElementById('demoModeBanner');
+            if (demoBanner) demoBanner.classList.toggle('hidden', !state.isDemo);
 
             // KPIs
             const totalFlights = state.flights.length;
-            const knownFlights = state.flights.filter(f => f.outcome !== 'Unknown');
-            const succ = knownFlights.filter(f => f.outcome === 'Success').length;
-            const part = knownFlights.filter(f => f.outcome === 'Partial Failure').length;
-            const fail = knownFlights.filter(f => f.outcome === 'Failure').length;
-            const rate = knownFlights.length ? Math.round((succ / knownFlights.length) * 100) + '%' : '—';
-
+            const completed = state.flights.filter(f => f.outcome !== 'Unknown');
+            const successes = completed.filter(f => f.outcome === 'Success').length;
+            const rateStr = completed.length ? `${Math.round((successes / completed.length) * 100)}%` : '—';
             const activeAssets = state.machines.filter(m => m.status === 'Operational' || m.status === 'In Assembly').length;
             const rocketsReady = state.machines.filter(m => m.category === 'Rockets' && m.status === 'Operational').length;
 
-            document.getElementById('kpiTotalFlights').textContent = totalFlights;
-            document.getElementById('kpiSuccessRate').textContent = rate;
-            document.getElementById('kpiSuccessSub').textContent = knownFlights.length
-                ? `${succ} success · ${part} partial · ${fail} failure`
+            document.getElementById('kpiTotalFlights').textContent = String(totalFlights);
+            document.getElementById('kpiSuccessRate').textContent = rateStr;
+            document.getElementById('kpiSuccessSub').textContent = completed.length
+                ? `${successes} of ${completed.length} completed`
                 : 'No completed flights';
-            document.getElementById('kpiActiveAssets').textContent = activeAssets;
-            document.getElementById('kpiRocketsReady').textContent = rocketsReady;
+            document.getElementById('kpiActiveAssets').textContent = String(activeAssets);
+            document.getElementById('kpiRocketsReady').textContent = String(rocketsReady);
 
-            // Recent Flights (last 5)
-            const recentEl = document.getElementById('overviewRecentFlights');
+            // Recent Flights (last 5 by date desc)
+            const recentWrap = document.getElementById('overviewRecentFlights');
             const recent = [...state.flights]
                 .sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.number || '').localeCompare(a.number || ''))
                 .slice(0, 5);
 
             if (!recent.length) {
-                recentEl.innerHTML = `<div class="text-xs sm:text-sm text-slate-400 py-4 text-center">No flights logged yet. Click <strong>Log Flight</strong> to record your first launch.</div>`;
+                recentWrap.innerHTML = `<div class="text-xs sm:text-sm text-slate-400 py-4 text-center">No flights logged yet. Click <span class="text-white font-semibold">Log Flight</span> to record your first launch.</div>`;
             } else {
-                recentEl.innerHTML = recent.map(f => {
-                    const rName = resolveFlightRocketName(f);
-                    const obj = resolveFlightObjective(f);
-                    return `
-                        <button type="button" data-action="goto-flight" data-id="${escapeHtml(f.id)}" class="w-full text-left p-3 rounded-lg bg-[#0e131b] border border-[#263244] hover:border-[#425573] transition-colors flex flex-wrap items-center justify-between gap-2">
-                            <div class="min-w-0 flex-1">
-                                <div class="font-mono text-xs sm:text-sm font-semibold text-white break-words">
-                                    <span class="text-sky-300">${escapeHtml(f.number)}</span>
-                                    <span class="text-slate-400 mx-1">:</span>
-                                    <span>${escapeHtml(rName)}</span>
-                                    <span class="text-slate-400 mx-1">&rarr;</span>
-                                    <span>${escapeHtml(obj)}</span>
-                                </div>
-                                <div class="text-xs text-slate-400 mt-0.5">${escapeHtml(f.date || 'No date')}</div>
+                recentWrap.innerHTML = recent.map(f => `
+                    <div onclick="openFlightDrawer('${escapeHtml(f.id)}')" class="p-3 rounded-lg bg-[#0e131b] border border-[#232e3f] hover:border-[#425573] cursor-pointer flex flex-col sm:flex-row sm:items-center justify-between gap-2 transition-colors">
+                        <div class="min-w-0">
+                            <div class="font-mono text-xs sm:text-sm font-semibold text-white truncate">
+                                <span class="text-sky-300">${escapeHtml(f.number)}</span> : ${escapeHtml(getFlightRocketName(f))} &rarr; ${escapeHtml(getFlightObjectiveLabel(f))}
                             </div>
-                            <span class="badge ${outcomeBadgeClass(f.outcome)} shrink-0">${escapeHtml(f.outcome)}</span>
-                        </button>
-                    `;
-                }).join('');
+                            <div class="text-xs text-slate-400 mt-0.5">${escapeHtml(f.date || 'No date')}</div>
+                        </div>
+                        <span class="badge ${outcomeBadgeClass(f.outcome)} self-start sm:self-auto shrink-0">${escapeHtml(f.outcome)}</span>
+                    </div>
+                `).join('');
             }
 
             // Active Stations
-            const stEl = document.getElementById('overviewActiveStations');
+            const stationsWrap = document.getElementById('overviewActiveStations');
             const stations = state.machines.filter(m => m.category === 'Stations' && (m.status === 'Operational' || m.status === 'In Assembly'));
             if (!stations.length) {
-                stEl.innerHTML = `<div class="text-xs sm:text-sm text-slate-400 py-4 text-center">No active stations or surface bases yet.</div>`;
+                stationsWrap.innerHTML = `<div class="text-xs sm:text-sm text-slate-400 py-4 text-center">No active stations yet.</div>`;
             } else {
-                stEl.innerHTML = stations.map(st => {
-                    const mods = st.modules || [];
-                    const docked = mods.filter(x => x.docked).length;
+                stationsWrap.innerHTML = stations.map(st => {
+                    const mods = Array.isArray(st.modules) ? st.modules : [];
+                    const dockedCount = mods.filter(x => x.docked).length;
+                    const occ = clampInt(st.occupiedPorts, 0, 50, 0);
+                    const tot = clampInt(st.totalPorts, 0, 50, 0);
                     return `
-                        <button type="button" data-action="goto-stations" class="w-full text-left p-3 rounded-lg bg-[#0e131b] border border-[#263244] hover:border-[#425573] transition-colors space-y-1.5">
+                        <div onclick="goToStations()" class="p-3 rounded-lg bg-[#0e131b] border border-[#232e3f] hover:border-[#425573] cursor-pointer space-y-1.5 transition-colors">
                             <div class="flex items-center justify-between gap-2">
-                                <span class="font-bold text-sm text-white truncate">${escapeHtml(st.name)}</span>
+                                <span class="font-mono text-sm font-bold text-white truncate">${escapeHtml(st.name)}</span>
                                 <span class="badge ${statusBadgeClass(st.status)} shrink-0">${escapeHtml(st.status)}</span>
                             </div>
                             <div class="flex items-center justify-between text-xs text-slate-400">
-                                <span>Modules: <strong class="text-slate-200">${docked}/${mods.length}</strong></span>
-                                <span>Ports: <strong class="text-slate-200">${st.occupiedPorts || 0}/${st.totalPorts || 0}</strong></span>
+                                <span>${escapeHtml(getBodyName(st.body))}</span>
+                                <span class="font-mono">${dockedCount}/${mods.length} mods · ${occ}/${tot} ports</span>
                             </div>
-                        </button>
+                        </div>
                     `;
                 }).join('');
             }
@@ -2413,78 +2423,76 @@
         }
 
         function renderOverviewCharts() {
-            // 1. Rocket Reliability Breakdown SVG
-            const relEl = document.getElementById('chartRocketReliability');
-            const rockets = state.machines
-                .filter(m => m.category === 'Rockets')
-                .map(r => ({ name: r.name, stats: getRocketStats(r.id) }))
-                .filter(x => x.stats.known > 0);
+            // 1. Rocket Reliability Breakdown
+            const relWrap = document.getElementById('chartRocketReliability');
+            const rockets = state.machines.filter(m => m.category === 'Rockets');
+            const rows = rockets.map(r => ({ name: r.name, ...getRocketStats(r.id) })).filter(r => r.total > 0);
 
-            if (!rockets.length) {
-                relEl.innerHTML = `<div class="text-xs text-slate-400 py-6 text-center">Log flights with a rocket to view reliability breakdown.</div>`;
+            if (!rows.length) {
+                relWrap.innerHTML = `<div class="text-xs text-slate-400 py-6 text-center">Log flights with your rockets to see reliability metrics.</div>`;
             } else {
-                const rowH = 30;
-                const svgH = rockets.length * rowH + 10;
-                const labelW = 115;
-                const barMaxW = 185;
-                const totalW = 360;
-                const bars = rockets.map((r, i) => {
-                    const y = i * rowH + 6;
-                    const sW = (r.stats.success / r.stats.known) * barMaxW;
-                    const pW = (r.stats.partial / r.stats.known) * barMaxW;
-                    const fW = (r.stats.failure / r.stats.known) * barMaxW;
-                    const shortName = r.name.length > 14 ? r.name.slice(0, 13) + '…' : r.name;
+                const maxTotal = Math.max(...rows.map(r => r.total), 1);
+                relWrap.innerHTML = `<div class="space-y-2.5">` + rows.map(r => {
+                    const sPct = (r.success / maxTotal) * 100;
+                    const pPct = (r.partial / maxTotal) * 100;
+                    const fPct = (r.failure / maxTotal) * 100;
                     return `
-                        <g transform="translate(0, ${y})">
-                            <text x="0" y="14" fill="#cbd5e1" font-size="12" font-family="JetBrains Mono, monospace">${escapeHtml(shortName)}</text>
-                            <rect x="${labelW}" y="3" width="${barMaxW}" height="14" rx="4" fill="#0e131b" stroke="#263244" stroke-width="1"/>
-                            ${sW > 0 ? `<rect x="${labelW}" y="3" width="${sW.toFixed(1)}" height="14" rx="3" fill="#34d399"/>` : ''}
-                            ${pW > 0 ? `<rect x="${(labelW + sW).toFixed(1)}" y="3" width="${pW.toFixed(1)}" height="14" fill="#fbbf24"/>` : ''}
-                            ${fW > 0 ? `<rect x="${(labelW + sW + pW).toFixed(1)}" y="3" width="${fW.toFixed(1)}" height="14" rx="3" fill="#fb7185"/>` : ''}
-                            <text x="${labelW + barMaxW + 8}" y="14" fill="#94a3b8" font-size="12">${r.stats.rate}% (${r.stats.known})</text>
-                        </g>
+                        <div class="space-y-1">
+                            <div class="flex items-center justify-between text-xs">
+                                <span class="font-mono text-slate-200 truncate">${escapeHtml(r.name)}</span>
+                                <span class="font-mono text-slate-400 shrink-0 ml-2">${r.rate}% (${r.total})</span>
+                            </div>
+                            <div class="w-full h-2.5 rounded-full bg-[#0d121a] border border-[#232e3f] overflow-hidden flex">
+                                ${sPct > 0 ? `<div style="width:${sPct}%;background:#34d399;"></div>` : ''}
+                                ${pPct > 0 ? `<div style="width:${pPct}%;background:#fbbf24;"></div>` : ''}
+                                ${fPct > 0 ? `<div style="width:${fPct}%;background:#fb7185;"></div>` : ''}
+                            </div>
+                        </div>
                     `;
-                }).join('');
-                relEl.innerHTML = `<svg viewBox="0 0 ${totalW} ${svgH}" width="100%" height="${svgH}" role="img" aria-label="Rocket reliability chart">${bars}</svg>`;
+                }).join('') + `</div>`;
             }
 
-            // 2. Flights Over Time SVG
-            const timeEl = document.getElementById('chartFlightsOverTime');
-            const counts = {};
+            // 2. Flights Over Time (Monthly Bar Chart SVG)
+            const timeWrap = document.getElementById('chartFlightsOverTime');
+            const monthCounts = new Map();
             state.flights.forEach(f => {
-                const key = (f.date && f.date.length >= 7) ? f.date.slice(0, 7) : 'Undated';
-                counts[key] = (counts[key] || 0) + 1;
+                if (!f.date || f.date.length < 7) return;
+                const ym = f.date.slice(0, 7);
+                monthCounts.set(ym, (monthCounts.get(ym) || 0) + 1);
             });
-            const keys = Object.keys(counts).sort().slice(-6);
-            if (!keys.length) {
-                timeEl.innerHTML = `<div class="text-xs text-slate-400 py-6 text-center">No flight timeline data yet.</div>`;
+            const sortedMonths = Array.from(monthCounts.entries()).sort((a, b) => a[0].localeCompare(b[0])).slice(-8);
+
+            if (!sortedMonths.length) {
+                timeWrap.innerHTML = `<div class="text-xs text-slate-400 py-6 text-center">No dated flights logged yet.</div>`;
             } else {
-                const maxVal = Math.max(1, ...keys.map(k => counts[k]));
-                const svgW = 360;
-                const svgH = 140;
-                const plotH = 95;
-                const step = svgW / keys.length;
-                const barW = Math.min(34, step * 0.55);
-                const cols = keys.map((k, i) => {
-                    const v = counts[k];
-                    const h = Math.max(6, Math.round((v / maxVal) * plotH));
-                    const x = i * step + (step - barW) / 2;
-                    const y = plotH - h + 16;
-                    const label = k.length === 7 ? k.slice(2) : k;
+                const maxVal = Math.max(...sortedMonths.map(x => x[1]), 1);
+                const w = Math.max(320, sortedMonths.length * 56);
+                const h = 140;
+                const barW = 28;
+                const barsSvg = sortedMonths.map(([ym, count], idx) => {
+                    const x = 24 + idx * ((w - 48) / Math.max(sortedMonths.length, 1));
+                    const barH = Math.max(8, Math.round((count / maxVal) * 86));
+                    const y = 104 - barH;
+                    const label = ym.slice(2);
                     return `
                         <g>
-                            <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h}" rx="4" fill="#38bdf8"/>
-                            <text x="${(x + barW / 2).toFixed(1)}" y="${(y - 5).toFixed(1)}" text-anchor="middle" fill="#e2e8f0" font-size="12" font-weight="600">${v}</text>
-                            <text x="${(x + barW / 2).toFixed(1)}" y="${svgH - 6}" text-anchor="middle" fill="#94a3b8" font-size="12">${escapeHtml(label)}</text>
+                            <rect x="${x}" y="${y}" width="${barW}" height="${barH}" rx="4" fill="#38bdf8" opacity="0.85"/>
+                            <text x="${x + barW / 2}" y="${y - 5}" text-anchor="middle" fill="#e2e8f0" font-size="10" font-family="JetBrains Mono, monospace">${count}</text>
+                            <text x="${x + barW / 2}" y="124" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="JetBrains Mono, monospace">${escapeHtml(label)}</text>
                         </g>
                     `;
                 }).join('');
-                timeEl.innerHTML = `<svg viewBox="0 0 ${svgW} ${svgH}" width="100%" height="${svgH}" role="img" aria-label="Flights over time chart">${cols}</svg>`;
+                timeWrap.innerHTML = `
+                    <svg viewBox="0 0 ${w} ${h}" class="w-full h-36" role="img" aria-label="Flights per month chart">
+                        <line x1="16" y1="104" x2="${w - 16}" y2="104" stroke="#253042" stroke-width="1"/>
+                        ${barsSvg}
+                    </svg>
+                `;
             }
         }
 
         // =========================================================
-        // RENDER: INVENTORY
+        // INVENTORY RENDERING & STATION MODULES
         // =========================================================
         function handleInventorySortChange() {
             state.ui.inventorySort = document.getElementById('inventorySort').value;
@@ -2492,166 +2500,213 @@
             renderInventory();
         }
 
+        function setInventoryCategory(cat) {
+            activeInventoryCategory = cat;
+            renderInventory();
+        }
+
+        function toggleCardDetails(id) {
+            expandedCardDetails[id] = !expandedCardDetails[id];
+            renderInventory();
+        }
+
+        function toggleStationAccordion(id) {
+            expandedStations[id] = !expandedStations[id];
+            renderInventory();
+        }
+
+        function toggleStationModuleDocked(stationId, moduleId) {
+            const st = state.machines.find(m => m.id === stationId);
+            if (!st || !Array.isArray(st.modules)) return;
+            const mod = st.modules.find(x => x.id === moduleId);
+            if (!mod) return;
+            mod.docked = !mod.docked;
+            const res = persistState();
+            if (!res.ok) {
+                mod.docked = !mod.docked;
+                showToast(res.reason, 'error');
+                return;
+            }
+            renderInventory();
+            renderOverview();
+        }
+
+        function addStationModule(stationId) {
+            const input = document.getElementById('newModInput_' + stationId);
+            if (!input) return;
+            const code = input.value.trim().toUpperCase();
+            if (!code) return;
+            const st = state.machines.find(m => m.id === stationId);
+            if (!st) return;
+            if (!Array.isArray(st.modules)) st.modules = [];
+            const mod = { id: genId('mod'), code, docked: true };
+            st.modules.push(mod);
+            const res = persistState();
+            if (!res.ok) {
+                st.modules.pop();
+                showToast(res.reason, 'error');
+                return;
+            }
+            input.value = '';
+            renderInventory();
+            renderOverview();
+        }
+
+        function removeStationModule(stationId, moduleId) {
+            const st = state.machines.find(m => m.id === stationId);
+            if (!st || !Array.isArray(st.modules)) return;
+            const prev = deepClone(st.modules);
+            st.modules = st.modules.filter(x => x.id !== moduleId);
+            const res = persistState();
+            if (!res.ok) {
+                st.modules = prev;
+                showToast(res.reason, 'error');
+                return;
+            }
+            renderInventory();
+            renderOverview();
+        }
+
         function renderInventory() {
             const cats = getAllCategories();
+            const bar = document.getElementById('inventoryCategoryBar');
+            const counts = { ALL: state.machines.length };
+            cats.forEach(c => { counts[c] = state.machines.filter(m => m.category === c).length; });
+
             if (activeInventoryCategory !== 'ALL' && !cats.includes(activeInventoryCategory)) {
                 activeInventoryCategory = 'ALL';
             }
 
-            // Sync sort dropdown
-            const sortSel = document.getElementById('inventorySort');
-            if (sortSel && state.ui?.inventorySort) sortSel.value = state.ui.inventorySort;
-
-            // Render Category Bar
-            const bar = document.getElementById('inventoryCategoryBar');
-            const totalCount = state.machines.length;
-            let barHtml = `
-                <button type="button" data-action="select-cat" data-cat="ALL" class="sfs-btn ${activeInventoryCategory === 'ALL' ? 'sfs-btn-active' : ''} px-3 py-1.5 text-xs whitespace-nowrap">
-                    All Machines (${totalCount})
-                </button>
-            `;
+            let barHtml = `<button type="button" onclick="setInventoryCategory('ALL')" class="sfs-btn ${activeInventoryCategory === 'ALL' ? 'sfs-btn-active' : ''} px-3 py-1.5 text-xs">All Machines (${counts.ALL})</button>`;
             cats.forEach(c => {
-                const cnt = state.machines.filter(m => m.category === c).length;
-                const isCustom = !CORE_CATEGORIES.includes(c);
-                const activeCls = activeInventoryCategory === c ? 'sfs-btn-active' : '';
-                barHtml += `
-                    <div class="inline-flex items-center gap-1">
-                        <button type="button" data-action="select-cat" data-cat="${escapeHtml(c)}" class="sfs-btn ${activeCls} px-3 py-1.5 text-xs whitespace-nowrap">
-                            ${escapeHtml(c)} (${cnt})
-                        </button>
-                        ${isCustom ? `<button type="button" data-action="delete-cat" data-cat="${escapeHtml(c)}" class="sfs-btn btn-compact-icon w-7 h-7 p-0 text-rose-300 text-xs" aria-label="Delete category ${escapeHtml(c)}">&times;</button>` : ''}
-                    </div>
-                `;
+                const isActive = activeInventoryCategory === c;
+                barHtml += `<button type="button" onclick="setInventoryCategory('${escapeHtml(c)}')" class="sfs-btn ${isActive ? 'sfs-btn-active' : ''} px-3 py-1.5 text-xs">${escapeHtml(c)} (${counts[c] || 0})</button>`;
             });
-            barHtml += `
-                <button type="button" data-action="open-new-cat" class="sfs-btn px-3 py-1.5 text-xs text-sky-300 whitespace-nowrap">+ New Category</button>
-            `;
+            barHtml += `<button type="button" onclick="openCategoryModal()" class="sfs-btn px-3 py-1.5 text-xs text-sky-300">+ New Category</button>`;
             bar.innerHTML = barHtml;
 
-            // Filter & Sort
-            const query = (document.getElementById('inventorySearch').value || '').trim().toLowerCase();
-            const statusFilter = document.getElementById('inventoryStatusFilter').value;
-            let items = state.machines.filter(m => {
+            const sortSel = document.getElementById('inventorySort');
+            if (sortSel && state.ui.inventorySort) sortSel.value = state.ui.inventorySort;
+
+            const q = (document.getElementById('inventorySearch')?.value || '').trim().toLowerCase();
+            const statusFilter = document.getElementById('inventoryStatusFilter')?.value || 'ALL';
+            const sortBy = state.ui.inventorySort || 'name_asc';
+
+            let list = state.machines.filter(m => {
                 if (activeInventoryCategory !== 'ALL' && m.category !== activeInventoryCategory) return false;
                 if (statusFilter !== 'ALL' && m.status !== statusFilter) return false;
-                if (query) {
-                    const hay = `${m.name} ${m.category} ${getBodyName(m.body)} ${m.notes || ''} ${m.payloadNote || ''}`.toLowerCase();
-                    if (!hay.includes(query)) return false;
+                if (q) {
+                    const hay = `${m.name} ${m.category} ${m.status} ${getBodyName(m.body)} ${m.notes || ''} ${m.payloadNote || ''}`.toLowerCase();
+                    if (!hay.includes(q)) return false;
                 }
                 return true;
             });
 
-            const sortMode = state.ui?.inventorySort || 'name_asc';
-            items.sort((a, b) => {
-                if (sortMode === 'name_desc') return (b.name || '').localeCompare(a.name || '');
-                if (sortMode === 'status') return (a.status || '').localeCompare(b.status || '') || (a.name || '').localeCompare(b.name || '');
-                if (sortMode === 'category') return (a.category || '').localeCompare(b.category || '') || (a.name || '').localeCompare(b.name || '');
+            list.sort((a, b) => {
+                if (sortBy === 'name_desc') return (b.name || '').localeCompare(a.name || '');
+                if (sortBy === 'status') return (a.status || '').localeCompare(b.status || '') || (a.name || '').localeCompare(b.name || '');
+                if (sortBy === 'category') return (a.category || '').localeCompare(b.category || '') || (a.name || '').localeCompare(b.name || '');
                 return (a.name || '').localeCompare(b.name || '');
             });
 
             const grid = document.getElementById('inventoryGrid');
-            if (!items.length) {
-                grid.innerHTML = `<div class="sfs-panel p-8 text-center text-sm text-slate-400 col-span-full">No space machines match the current filter. Click <strong>+ Add Machine</strong> to register one.</div>`;
+            if (!list.length) {
+                grid.innerHTML = `<div class="col-span-full sfs-panel p-8 text-center text-sm text-slate-400">No machines match your filter. Click <span class="text-white font-semibold">+ Add Machine</span> to register hardware.</div>`;
                 return;
             }
 
-            grid.innerHTML = items.map(m => {
-                const inactive = ['Deorbited', 'Lost', 'Retired'].includes(m.status);
-                const imgUrl = m.imgId ? imageCache.get(m.imgId) : null;
-                const isCollapsed = expandedCardDetails[m.id] === false;
+            grid.innerHTML = list.map(m => {
+                const isInactive = m.status === 'Deorbited' || m.status === 'Lost' || m.status === 'Retired';
+                const imgSrc = m.imgId ? imageCache.get(m.imgId) : null;
+                const detailsOpen = !!expandedCardDetails[m.id];
+                const isRocket = m.category === 'Rockets';
+                const isStation = m.category === 'Stations';
+                const rocketStats = isRocket ? getRocketStats(m.id) : null;
 
-                // Locked 4:5 vertical portrait container (edge-to-edge, uncropped object-contain)
-                const bannerHtml = imgUrl
-                    ? `<button type="button" data-action="lightbox-machine" data-id="${escapeHtml(m.id)}" class="sfs-card-media-4-5 relative bg-[#0b0e14] overflow-hidden border-b border-[#253042] flex items-center justify-center text-left" aria-label="View full image of ${escapeHtml(m.name)}">
-                           <img src="${escapeHtml(imgUrl)}" alt="${escapeHtml(m.name)}" class="w-full h-full object-contain">
-                           <span class="absolute bottom-2 right-2 px-2 py-0.5 rounded bg-black/60 text-xs font-semibold text-white">${escapeHtml(m.category)}</span>
-                       </button>`
-                    : `<div class="sfs-card-media-4-5 relative bg-[#0b0e14] overflow-hidden border-b border-[#253042] flex flex-col items-center justify-center gap-2 text-center text-slate-400 select-none">
-                           ${getCategoryIconSvg(m.category, 'w-10 h-10 text-slate-400 opacity-75')}
-                           <div class="text-xs uppercase tracking-wider font-semibold text-slate-300">${escapeHtml(m.category)}</div>
-                           <div class="text-xs text-slate-400 px-3">${m.category !== 'Rockets' ? escapeHtml(getBodyName(m.body)) : 'Launch Vehicle'}</div>
+                const mediaHtml = imgSrc
+                    ? `<div onclick="openLightbox('${escapeHtml(imgSrc)}', '${escapeHtml(m.name)}')" class="sfs-card-media-4-5 bg-[#0b0e14] border-b border-[#232e3f] flex items-center justify-center overflow-hidden cursor-pointer">
+                           <img src="${escapeHtml(imgSrc)}" alt="${escapeHtml(m.name)}" class="w-full h-full object-contain">
+                       </div>`
+                    : `<div class="sfs-card-media-4-5 bg-[#0b0e14] border-b border-[#232e3f] flex flex-col items-center justify-center gap-2 text-slate-400 select-none">
+                           ${getCategoryIconSvg(m.category, 'w-10 h-10 opacity-75')}
+                           <div class="text-xs font-bold uppercase tracking-wider text-slate-300">${escapeHtml(m.category)}</div>
+                           <div class="text-xs text-slate-400 px-3 text-center truncate max-w-full">${isRocket ? 'Launch Vehicle' : escapeHtml(getBodyName(m.body))}</div>
                        </div>`;
 
-                // Meta block by category
-                let metaHtml = '';
-                if (m.category === 'Rockets') {
-                    const stats = getRocketStats(m.id);
-                    const relTxt = stats.known ? `${stats.rate}% (${stats.success}/${stats.known})` : 'No flights';
-                    metaHtml = `
-                        <div class="p-3 rounded-lg bg-[#0e131b] border border-[#263244] space-y-2 text-xs">
-                            <div class="grid grid-cols-2 gap-2">
-                                <div>
-                                    <div class="text-slate-400 uppercase">Stages</div>
-                                    <div class="font-bold text-white mt-0.5">${escapeHtml(m.stages || 3)}</div>
-                                </div>
-                                <div>
-                                    <div class="text-slate-400 uppercase">Reliability</div>
-                                    <div class="font-bold text-white mt-0.5">${escapeHtml(relTxt)}</div>
-                                </div>
-                            </div>
-                            ${m.payloadNote ? `<div class="pt-1.5 border-t border-[#1e2838] text-slate-300"><span class="text-slate-400 uppercase mr-1">Capacity:</span>${escapeHtml(m.payloadNote)}</div>` : ''}
-                        </div>
-                    `;
-                } else if (m.category === 'Stations') {
-                    const mods = m.modules || [];
+                let stationHtml = '';
+                if (isStation) {
+                    const mods = Array.isArray(m.modules) ? m.modules : [];
                     const dockedCount = mods.filter(x => x.docked).length;
                     const stOpen = !!expandedStations[m.id];
-                    metaHtml = `
-                        <div class="space-y-2.5 text-xs">
-                            <div class="p-2.5 rounded-lg bg-[#0e131b] border border-[#263244] flex items-center justify-between gap-2">
-                                <span class="text-slate-400">Location: <strong class="text-slate-200">${escapeHtml(getBodyName(m.body))}</strong></span>
-                                <span class="text-slate-400 shrink-0">Ports: <strong class="text-white">${m.occupiedPorts || 0}/${m.totalPorts || 0}</strong></span>
-                            </div>
-                            <button type="button" data-action="toggle-station" data-id="${escapeHtml(m.id)}" class="sfs-accordion-bar" aria-expanded="${stOpen}">
-                                <span>${stOpen ? '&#9660;' : '&#9654;'} Modules (${dockedCount}/${mods.length} docked)</span>
+                    const occ = clampInt(m.occupiedPorts, 0, 50, 0);
+                    const tot = clampInt(m.totalPorts, 0, 50, 0);
+                    stationHtml = `
+                        <div class="pt-2 space-y-2">
+                            <button type="button" onclick="toggleStationAccordion('${escapeHtml(m.id)}')" class="sfs-accordion-bar">
+                                <span>Modules (${dockedCount}/${mods.length}) · Ports ${occ}/${tot}</span>
+                                <span>${stOpen ? '▾' : '▸'}</span>
                             </button>
-                            <div class="${stOpen ? '' : 'hidden'} p-3 rounded-lg bg-[#0e131b] border border-[#263244] space-y-2">
-                                ${mods.length ? mods.map(mod => `
-                                    <div class="flex items-center justify-between gap-2">
-                                        <label class="inline-flex items-center gap-2 cursor-pointer text-slate-200 font-mono min-w-0">
-                                            <input type="checkbox" data-action="toggle-module" data-id="${escapeHtml(m.id)}" data-mod="${escapeHtml(mod.id)}" ${mod.docked ? 'checked' : ''} class="w-4 h-4 shrink-0">
-                                            <span class="${mod.docked ? 'text-white' : 'text-slate-400'} truncate">${escapeHtml(mod.code)}</span>
-                                        </label>
-                                        <button type="button" data-action="delete-module" data-id="${escapeHtml(m.id)}" data-mod="${escapeHtml(mod.id)}" class="text-rose-300 hover:text-white px-2 py-1" aria-label="Remove module ${escapeHtml(mod.code)}">&times;</button>
+                            ${stOpen ? `
+                                <div class="p-2.5 rounded-lg bg-[#0d121a] border border-[#232e3f] space-y-2">
+                                    ${mods.length ? mods.map(mod => `
+                                        <div class="flex items-center justify-between gap-2 text-xs">
+                                            <label class="inline-flex items-center gap-2 cursor-pointer min-w-0">
+                                                <input type="checkbox" ${mod.docked ? 'checked' : ''} onchange="toggleStationModuleDocked('${escapeHtml(m.id)}', '${escapeHtml(mod.id)}')" class="w-3.5 h-3.5">
+                                                <span class="font-mono ${mod.docked ? 'text-emerald-300' : 'text-slate-400'} truncate">${escapeHtml(mod.code)}</span>
+                                            </label>
+                                            <button type="button" onclick="removeStationModule('${escapeHtml(m.id)}', '${escapeHtml(mod.id)}')" class="text-slate-400 hover:text-rose-300 px-1" aria-label="Remove module">&times;</button>
+                                        </div>
+                                    `).join('') : `<div class="text-xs text-slate-400">No modules added.</div>`}
+                                    <div class="flex gap-1.5 pt-1">
+                                        <input id="newModInput_${escapeHtml(m.id)}" type="text" placeholder="e.g. LAB-01" class="sfs-input py-1 px-2 text-xs font-mono flex-1 min-w-0">
+                                        <button type="button" onclick="addStationModule('${escapeHtml(m.id)}')" class="sfs-btn px-2.5 py-1 text-xs shrink-0">Add</button>
                                     </div>
-                                `).join('') : `<div class="text-slate-400">No modules added yet.</div>`}
-                                <div class="pt-2 border-t border-[#1e2838] flex flex-wrap sm:flex-nowrap gap-1.5">
-                                    <input id="modInput_${escapeHtml(m.id)}" type="text" placeholder="e.g. TANK-01" class="sfs-input py-1.5 text-xs font-mono flex-1 min-w-0">
-                                    <button type="button" data-action="add-module" data-id="${escapeHtml(m.id)}" class="sfs-btn px-3 py-1.5 text-xs shrink-0">Add</button>
                                 </div>
-                            </div>
-                        </div>
-                    `;
-                } else {
-                    metaHtml = `
-                        <div class="p-2.5 rounded-lg bg-[#0e131b] border border-[#263244] text-xs text-slate-300">
-                            <span class="text-slate-400 uppercase mr-1">Body:</span>${escapeHtml(getBodyName(m.body))}
+                            ` : ''}
                         </div>
                     `;
                 }
 
                 return `
-                    <article class="sfs-panel overflow-hidden flex flex-col ${inactive ? 'card-inactive' : ''}">
-                        ${bannerHtml}
-                        <div class="p-4 space-y-3 flex-1 flex flex-col">
-                            <div class="flex items-start justify-between gap-2">
-                                <h3 class="font-mono font-bold text-base text-white break-words min-w-0 flex-1">${escapeHtml(m.name)}</h3>
-                                <div class="flex items-center gap-1.5 shrink-0">
-                                    <span class="badge ${statusBadgeClass(m.status)}">${escapeHtml(m.status)}</span>
-                                    <button type="button" data-action="toggle-card-details" data-id="${escapeHtml(m.id)}" class="sfs-btn btn-compact-icon w-7 h-7 p-0 text-slate-300" aria-label="${isCollapsed ? 'Expand' : 'Minimize'} details for ${escapeHtml(m.name)}" aria-expanded="${!isCollapsed}">
-                                        <svg class="w-3.5 h-3.5 transition-transform duration-200" style="transform: rotate(${isCollapsed ? '-90deg' : '0deg'});" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24" aria-hidden="true">
-                                            <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/>
-                                        </svg>
-                                    </button>
+                    <article class="sfs-panel overflow-hidden flex flex-col ${isInactive ? 'card-inactive' : ''}">
+                        ${mediaHtml}
+                        <div class="p-3.5 sm:p-4 flex-1 flex flex-col justify-between gap-3">
+                            <div class="space-y-2.5">
+                                <div class="flex items-start justify-between gap-2">
+                                    <h3 class="font-mono text-sm sm:text-base font-bold text-white break-words min-w-0">${escapeHtml(m.name)}</h3>
+                                    <div class="flex items-center gap-1.5 shrink-0">
+                                        <span class="badge ${statusBadgeClass(m.status)}">${escapeHtml(m.status)}</span>
+                                        <button type="button" onclick="toggleCardDetails('${escapeHtml(m.id)}')" class="sfs-btn btn-compact-icon w-7 h-7 p-0 text-xs" aria-label="Toggle machine details" aria-expanded="${detailsOpen}">
+                                            ${detailsOpen ? '▾' : '›'}
+                                        </button>
+                                    </div>
                                 </div>
-                            </div>
-                            <div class="${isCollapsed ? 'hidden' : 'space-y-3 flex-1 flex flex-col'}">
-                                ${metaHtml}
-                                ${m.notes ? `<p class="text-xs text-slate-300 leading-relaxed break-words">${escapeHtml(m.notes)}</p>` : ''}
-                                <div class="pt-2 mt-auto flex items-center gap-2">
-                                    <button type="button" data-action="edit-machine" data-id="${escapeHtml(m.id)}" class="sfs-btn flex-1 py-2 text-xs">Edit</button>
-                                    <button type="button" data-action="delete-machine" data-id="${escapeHtml(m.id)}" class="sfs-btn sfs-btn-danger px-3.5 py-2 text-xs">Delete</button>
-                                </div>
+
+                                ${detailsOpen ? `
+                                    <div class="space-y-2 pt-2 border-t border-[#232e3f] text-xs">
+                                        ${isRocket ? `
+                                            <div class="grid grid-cols-2 gap-2">
+                                                <div>
+                                                    <div class="text-slate-400 uppercase tracking-wider">Stages</div>
+                                                    <div class="font-mono text-slate-200 font-semibold">${escapeHtml(m.stages || '—')}</div>
+                                                </div>
+                                                <div>
+                                                    <div class="text-slate-400 uppercase tracking-wider">Reliability</div>
+                                                    <div class="font-mono text-slate-200 font-semibold">${rocketStats && rocketStats.total ? `${rocketStats.rate}% (${rocketStats.total})` : 'No flights'}</div>
+                                                </div>
+                                            </div>
+                                            ${m.payloadNote ? `<div><span class="text-slate-400">Payload:</span> <span class="text-slate-200">${escapeHtml(m.payloadNote)}</span></div>` : ''}
+                                        ` : `
+                                            <div><span class="text-slate-400 uppercase tracking-wider">Body:</span> <span class="text-slate-200">${escapeHtml(getBodyName(m.body))}</span></div>
+                                        `}
+                                        ${m.notes ? `<p class="text-slate-300 leading-relaxed break-words">${escapeHtml(m.notes)}</p>` : ''}
+                                        ${stationHtml}
+                                        <div class="flex items-center justify-end gap-2 pt-2">
+                                            <button type="button" onclick="openMachineDrawer('${escapeHtml(m.id)}')" class="sfs-btn px-3 py-1.5 text-xs">Edit</button>
+                                            <button type="button" onclick="confirmDeleteMachine('${escapeHtml(m.id)}')" class="sfs-btn sfs-btn-danger px-3 py-1.5 text-xs">Delete</button>
+                                        </div>
+                                    </div>
+                                ` : ''}
                             </div>
                         </div>
                     </article>
@@ -2660,7 +2715,357 @@
         }
 
         // =========================================================
-        // RENDER: FLIGHT LOG
+        // MACHINE DRAWER & AUTO-NAMER
+        // =========================================================
+        function openMachineDrawer(editId = null) {
+            const form = document.getElementById('machineForm');
+            form.reset();
+            pendingMachineImgData = null;
+            pendingMachineImgCleared = false;
+            document.getElementById('machineImgPreviewWrap').classList.add('hidden');
+            document.getElementById('machineImgPreview').src = '';
+
+            // Populate categories
+            const catSel = document.getElementById('machineCategory');
+            catSel.innerHTML = getAllCategories().map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
+
+            // Populate bodies
+            const bodySel = document.getElementById('machineTargetBody');
+            bodySel.innerHTML = (state.naming.bodies || []).map(b => `<option value="${escapeHtml(b.code)}">${escapeHtml(b.name)} (${escapeHtml(b.code)})</option>`).join('');
+
+            const existing = editId ? state.machines.find(m => m.id === editId) : null;
+            document.getElementById('machineEditId').value = existing ? existing.id : '';
+            document.getElementById('machineDrawerTitle').textContent = existing ? 'Edit Space Machine' : 'Add Space Machine';
+
+            if (existing) {
+                catSel.value = existing.category;
+                document.getElementById('machineStatus').value = existing.status || 'Operational';
+                if (existing.body) bodySel.value = existing.body;
+                document.getElementById('rocketStages').value = existing.stages || 3;
+                document.getElementById('rocketPayloadNote').value = existing.payloadNote || '';
+                document.getElementById('stationTotalPorts').value = existing.totalPorts ?? 4;
+                document.getElementById('stationOccupiedPorts').value = existing.occupiedPorts ?? 0;
+                document.getElementById('machineNotes').value = existing.notes || '';
+                document.getElementById('machineManualToggle').checked = true;
+                document.getElementById('machineManualName').value = existing.name || '';
+                if (existing.imgId && imageCache.has(existing.imgId)) {
+                    document.getElementById('machineImgPreview').src = imageCache.get(existing.imgId);
+                    document.getElementById('machineImgPreviewWrap').classList.remove('hidden');
+                }
+            } else {
+                if (activeInventoryCategory !== 'ALL' && getAllCategories().includes(activeInventoryCategory)) {
+                    catSel.value = activeInventoryCategory;
+                }
+                document.getElementById('machineManualToggle').checked = false;
+            }
+
+            updateMachineAutoNamerUI();
+            toggleMachineManualMode();
+            document.getElementById('machineDrawer').classList.remove('hidden');
+            pushOverlay('machineDrawer', closeMachineDrawer);
+        }
+
+        function closeMachineDrawer() {
+            document.getElementById('machineDrawer').classList.add('hidden');
+            popOverlay('machineDrawer');
+        }
+
+        function toggleMachineManualMode() {
+            const manual = document.getElementById('machineManualToggle').checked;
+            document.getElementById('machineAutoNamerBox').classList.toggle('hidden', manual);
+            document.getElementById('machineManualBox').classList.toggle('hidden', !manual);
+            updateMachinePreview();
+        }
+
+        function updateMachineAutoNamerUI() {
+            const cat = document.getElementById('machineCategory').value;
+            const isRocket = cat === 'Rockets';
+            const isStation = cat === 'Stations';
+
+            document.getElementById('rocketExtraFields').classList.toggle('hidden', !isRocket);
+            document.getElementById('stationExtraFields').classList.toggle('hidden', !isStation);
+            document.getElementById('machineBodyField').classList.toggle('hidden', isRocket);
+
+            const fieldsWrap = document.getElementById('machineAutoNamerFields');
+            if (isRocket) {
+                const fams = state.naming.rocketFamilies || [];
+                const roles = state.naming.rocketRoles || [];
+                fieldsWrap.innerHTML = `
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                            <label for="anRocketFamily" class="block text-xs text-slate-400 mb-1">Family</label>
+                            <select id="anRocketFamily" onchange="updateMachinePreview()" class="sfs-select">
+                                ${fams.map(f => `<option value="${escapeHtml(f.name)}">${escapeHtml(f.name)}</option>`).join('')}
+                            </select>
+                        </div>
+                        <div>
+                            <label for="anRocketGen" class="block text-xs text-slate-400 mb-1">Generation</label>
+                            <input id="anRocketGen" type="number" min="1" max="99" value="1" oninput="updateMachinePreview()" class="sfs-input font-mono">
+                        </div>
+                    </div>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                            <label for="anRocketBoosters" class="block text-xs text-slate-400 mb-1">Side Boosters</label>
+                            <select id="anRocketBoosters" onchange="updateMachinePreview()" class="sfs-select">
+                                <option value="0">0 Boosters</option>
+                                <option value="2" selected>2 Boosters</option>
+                                <option value="4">4 Boosters</option>
+                                <option value="6">6 Boosters</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label for="anRocketRole" class="block text-xs text-slate-400 mb-1">Role Code</label>
+                            <select id="anRocketRole" onchange="updateMachinePreview()" class="sfs-select">
+                                ${roles.map(r => `<option value="${escapeHtml(r.code)}">${escapeHtml(r.code)} — ${escapeHtml(r.desc)}</option>`).join('')}
+                            </select>
+                        </div>
+                    </div>
+                `;
+            } else if (isStation) {
+                const facs = state.naming.facilities || [];
+                fieldsWrap.innerHTML = `
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                            <label for="anFacility" class="block text-xs text-slate-400 mb-1">Facility Type</label>
+                            <select id="anFacility" onchange="updateMachinePreview()" class="sfs-select">
+                                ${facs.map(f => `<option value="${escapeHtml(f.name)}">${escapeHtml(f.name)}</option>`).join('')}
+                            </select>
+                        </div>
+                        <div>
+                            <label for="anFacilityNum" class="block text-xs text-slate-400 mb-1">Number</label>
+                            <input id="anFacilityNum" type="number" min="1" max="99" value="1" oninput="updateMachinePreview()" class="sfs-input font-mono">
+                        </div>
+                    </div>
+                `;
+            } else {
+                const pRoles = state.naming.payloadRoles || [];
+                const bodies = state.naming.bodies || [];
+                fieldsWrap.innerHTML = `
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        <div>
+                            <label for="anPayloadRole" class="block text-xs text-slate-400 mb-1">Role</label>
+                            <select id="anPayloadRole" onchange="updateMachinePreview()" class="sfs-select">
+                                ${pRoles.map(r => `<option value="${escapeHtml(r.name)}">${escapeHtml(r.name)}</option>`).join('')}
+                            </select>
+                        </div>
+                        <div>
+                            <label for="anPayloadBody" class="block text-xs text-slate-400 mb-1">Body</label>
+                            <select id="anPayloadBody" onchange="syncBodyFromAutoNamer()" class="sfs-select">
+                                ${bodies.map(b => `<option value="${escapeHtml(b.code)}">${escapeHtml(b.code)} (${escapeHtml(b.name)})</option>`).join('')}
+                            </select>
+                        </div>
+                        <div>
+                            <label for="anPayloadNum" class="block text-xs text-slate-400 mb-1">Seq #</label>
+                            <input id="anPayloadNum" type="number" min="1" max="999" value="1" oninput="updateMachinePreview()" class="sfs-input font-mono">
+                        </div>
+                    </div>
+                `;
+            }
+            updateMachinePreview();
+        }
+
+        function syncBodyFromAutoNamer() {
+            const b = document.getElementById('anPayloadBody')?.value;
+            if (b) document.getElementById('machineTargetBody').value = b;
+            updateMachinePreview();
+        }
+
+        function computeMachineDesignation() {
+            if (document.getElementById('machineManualToggle').checked) {
+                return (document.getElementById('machineManualName').value || '').trim();
+            }
+            const cat = document.getElementById('machineCategory').value;
+            if (cat === 'Rockets') {
+                const fam = document.getElementById('anRocketFamily')?.value || 'Arc';
+                const gen = clampInt(document.getElementById('anRocketGen')?.value, 1, 99, 1);
+                const boosters = document.getElementById('anRocketBoosters')?.value || '0';
+                const role = document.getElementById('anRocketRole')?.value || 'L';
+                return `${fam} ${gen}-${boosters}${role}`;
+            }
+            if (cat === 'Stations') {
+                const fac = document.getElementById('anFacility')?.value || 'Perch';
+                const num = clampInt(document.getElementById('anFacilityNum')?.value, 1, 99, 1);
+                return `${fac} ${num}`;
+            }
+            const role = document.getElementById('anPayloadRole')?.value || 'Relay';
+            const body = document.getElementById('anPayloadBody')?.value || 'E';
+            const num = String(clampInt(document.getElementById('anPayloadNum')?.value, 1, 999, 1)).padStart(2, '0');
+            return `${role} ${body}-${num}`;
+        }
+
+        function updateMachinePreview() {
+            const name = computeMachineDesignation() || 'Unnamed Machine';
+            document.getElementById('machineNamePreview').textContent = name;
+            const editId = document.getElementById('machineEditId').value;
+            const dup = state.machines.some(m => m.name.toLowerCase() === name.toLowerCase() && m.id !== editId);
+            document.getElementById('machineDupWarning').classList.toggle('hidden', !dup);
+        }
+
+        async function handleMachineImageUpload(e) {
+            const file = e.target.files?.[0];
+            e.target.value = '';
+            if (!file) return;
+            const loader = document.getElementById('machineImgLoading');
+            loader.classList.remove('hidden');
+            try {
+                const { dataUrl, originalBytes, finalBytes } = await compressImageFile(file, 1000, 0.82);
+                pendingMachineImgData = dataUrl;
+                pendingMachineImgCleared = false;
+                document.getElementById('machineImgPreview').src = dataUrl;
+                document.getElementById('machineImgPreviewWrap').classList.remove('hidden');
+                showToast(`Image optimized (${formatBytes(originalBytes)} → ${formatBytes(finalBytes)}).`);
+            } catch (err) {
+                handleImageDecodeError(err);
+            } finally {
+                loader.classList.add('hidden');
+            }
+        }
+
+        function clearMachineImageSelection() {
+            pendingMachineImgData = null;
+            pendingMachineImgCleared = true;
+            document.getElementById('machineImgPreview').src = '';
+            document.getElementById('machineImgPreviewWrap').classList.add('hidden');
+        }
+
+        async function saveMachine(e) {
+            e.preventDefault();
+            const name = computeMachineDesignation();
+            if (!name) {
+                showToast('Please enter a designation for this machine.', 'error');
+                return;
+            }
+            const editId = document.getElementById('machineEditId').value;
+            const category = document.getElementById('machineCategory').value;
+            const status = document.getElementById('machineStatus').value;
+            const body = category === 'Rockets' ? 'E' : (document.getElementById('machineTargetBody').value || 'E');
+            const notes = document.getElementById('machineNotes').value.trim();
+
+            const prevMachines = deepClone(state.machines);
+            let target = editId ? state.machines.find(m => m.id === editId) : null;
+            const oldImgId = target?.imgId || null;
+            let newImgId = oldImgId;
+
+            if (pendingMachineImgData) {
+                newImgId = genId('img_m');
+                try {
+                    await saveImageToIDB(newImgId, pendingMachineImgData);
+                } catch {
+                    showToast('Failed to store image in browser database.', 'error');
+                    return;
+                }
+            } else if (pendingMachineImgCleared) {
+                newImgId = null;
+            }
+
+            const record = {
+                id: target ? target.id : genId('m'),
+                category,
+                name,
+                status,
+                body,
+                notes,
+                imgId: newImgId
+            };
+            if (category === 'Rockets') {
+                record.stages = clampInt(document.getElementById('rocketStages').value, 1, 10, 3);
+                record.payloadNote = document.getElementById('rocketPayloadNote').value.trim();
+            }
+            if (category === 'Stations') {
+                record.totalPorts = clampInt(document.getElementById('stationTotalPorts').value, 0, 50, 4);
+                record.occupiedPorts = clampInt(document.getElementById('stationOccupiedPorts').value, 0, record.totalPorts, 0);
+                record.modules = target && Array.isArray(target.modules) ? target.modules : [];
+            }
+
+            if (target) {
+                const idx = state.machines.findIndex(m => m.id === target.id);
+                state.machines[idx] = record;
+            } else {
+                state.machines.push(record);
+            }
+
+            const res = persistState();
+            if (!res.ok) {
+                state.machines = prevMachines;
+                if (newImgId && newImgId !== oldImgId) await deleteImageFromIDB(newImgId);
+                showToast(res.reason, 'error');
+                return;
+            }
+            if (oldImgId && oldImgId !== newImgId) await deleteImageFromIDB(oldImgId);
+
+            closeMachineDrawer();
+            renderAll();
+            updateStorageEstimate();
+            showToast(target ? `Updated ${name}.` : `Added ${name} to inventory.`);
+        }
+
+        function confirmDeleteMachine(id) {
+            const m = state.machines.find(x => x.id === id);
+            if (!m) return;
+            openConfirmModal({
+                title: 'Delete Machine',
+                message: `Delete "${m.name}" from your inventory? Past flight logs will keep its name as a historical record.`,
+                confirmLabel: 'Delete',
+                isDanger: true,
+                onConfirm: async () => {
+                    const prev = deepClone(state.machines);
+                    const oldImgId = m.imgId;
+                    state.machines = state.machines.filter(x => x.id !== id);
+                    const res = persistState();
+                    if (!res.ok) {
+                        state.machines = prev;
+                        showToast(res.reason, 'error');
+                        return;
+                    }
+                    if (oldImgId) await deleteImageFromIDB(oldImgId);
+                    renderAll();
+                    updateStorageEstimate();
+                    showToast(`Deleted ${m.name}.`);
+                }
+            });
+        }
+
+        // =========================================================
+        // CUSTOM CATEGORIES
+        // =========================================================
+        function openCategoryModal() {
+            document.getElementById('newCategoryNameInput').value = '';
+            document.getElementById('categoryModal').classList.remove('hidden');
+            pushOverlay('categoryModal', closeCategoryModal);
+            setTimeout(() => document.getElementById('newCategoryNameInput').focus(), 40);
+        }
+
+        function closeCategoryModal() {
+            document.getElementById('categoryModal').classList.add('hidden');
+            popOverlay('categoryModal');
+        }
+
+        function addCustomCategory() {
+            const name = document.getElementById('newCategoryNameInput').value.trim();
+            if (!name) {
+                showToast('Enter a category name.', 'error');
+                return;
+            }
+            const exists = getAllCategories().some(c => c.toLowerCase() === name.toLowerCase());
+            if (exists) {
+                showToast('That category already exists.', 'error');
+                return;
+            }
+            state.customCategories.push(name);
+            const res = persistState();
+            if (!res.ok) {
+                state.customCategories.pop();
+                showToast(res.reason, 'error');
+                return;
+            }
+            activeInventoryCategory = name;
+            closeCategoryModal();
+            renderInventory();
+            showToast(`Created category "${name}".`);
+        }
+
+        // =========================================================
+        // FLIGHT LOG RENDERING & DRAWER
         // =========================================================
         function handleFlightSortChange() {
             state.ui.flightSort = document.getElementById('flightSort').value;
@@ -2668,174 +3073,329 @@
             renderFlightLog();
         }
 
-        function flightNumValue(numStr) {
-            const match = String(numStr || '').match(/(\d+)/);
-            return match ? parseInt(match[1], 10) : 0;
+        function toggleFlightRow(id) {
+            expandedFlights[id] = !expandedFlights[id];
+            renderFlightLog();
+        }
+
+        function extractFlightNum(str) {
+            const m = String(str || '').match(/\d+/);
+            return m ? parseInt(m[0], 10) : 0;
         }
 
         function renderFlightLog() {
             const sortSel = document.getElementById('flightSort');
-            if (sortSel && state.ui?.flightSort) sortSel.value = state.ui.flightSort;
+            if (sortSel && state.ui.flightSort) sortSel.value = state.ui.flightSort;
 
-            const query = (document.getElementById('flightSearch').value || '').trim().toLowerCase();
-            const outcomeFilter = document.getElementById('flightOutcomeFilter').value;
+            const q = (document.getElementById('flightSearch')?.value || '').trim().toLowerCase();
+            const outcomeFilter = document.getElementById('flightOutcomeFilter')?.value || 'ALL';
+            const sortBy = state.ui.flightSort || 'date_desc';
 
             let list = state.flights.filter(f => {
                 if (outcomeFilter !== 'ALL' && f.outcome !== outcomeFilter) return false;
-                if (query) {
-                    const hay = `${f.number} ${resolveFlightRocketName(f)} ${resolveFlightObjective(f)} ${f.notes || ''} ${f.date || ''}`.toLowerCase();
-                    if (!hay.includes(query)) return false;
+                if (q) {
+                    const hay = `${f.number} ${f.date || ''} ${getFlightRocketName(f)} ${getFlightObjectiveLabel(f)} ${f.outcome} ${f.notes || ''}`.toLowerCase();
+                    if (!hay.includes(q)) return false;
                 }
                 return true;
             });
 
-            const sortMode = state.ui?.flightSort || 'date_desc';
             list.sort((a, b) => {
-                if (sortMode === 'date_asc') return (a.date || '').localeCompare(b.date || '') || flightNumValue(a.number) - flightNumValue(b.number);
-                if (sortMode === 'number_desc') return flightNumValue(b.number) - flightNumValue(a.number);
-                if (sortMode === 'number_asc') return flightNumValue(a.number) - flightNumValue(b.number);
-                return (b.date || '').localeCompare(a.date || '') || flightNumValue(b.number) - flightNumValue(a.number);
+                if (sortBy === 'date_asc') return (a.date || '').localeCompare(b.date || '') || extractFlightNum(a.number) - extractFlightNum(b.number);
+                if (sortBy === 'number_desc') return extractFlightNum(b.number) - extractFlightNum(a.number);
+                if (sortBy === 'number_asc') return extractFlightNum(a.number) - extractFlightNum(b.number);
+                return (b.date || '').localeCompare(a.date || '') || extractFlightNum(b.number) - extractFlightNum(a.number);
             });
 
-            const container = document.getElementById('flightLogContainer');
+            const wrap = document.getElementById('flightLogContainer');
             if (!list.length) {
-                container.innerHTML = `<div class="sfs-panel p-8 text-center text-sm text-slate-400">No flights match your filter. Click <strong>Log Flight</strong> to record a mission.</div>`;
+                wrap.innerHTML = `<div class="sfs-panel p-8 text-center text-sm text-slate-400">No flights match your filter. Click <span class="text-white font-semibold">Log Flight</span> to record a mission.</div>`;
                 return;
             }
 
-            container.innerHTML = list.map(f => {
+            wrap.innerHTML = list.map(f => {
                 const open = !!expandedFlights[f.id];
-                const rName = resolveFlightRocketName(f);
-                const obj = resolveFlightObjective(f);
-                const imgUrl = f.imgId ? imageCache.get(f.imgId) : null;
+                const imgSrc = f.imgId ? imageCache.get(f.imgId) : null;
                 return `
-                    <article class="sfs-panel overflow-hidden">
-                        <button type="button" data-action="toggle-flight" data-id="${escapeHtml(f.id)}" class="w-full text-left p-3.5 sm:p-4 flex flex-wrap items-center justify-between gap-2 hover:bg-[#161d29]/60 transition-colors" aria-expanded="${open}">
-                            <div class="min-w-0 flex-1">
-                                <div class="font-mono text-xs sm:text-sm font-bold text-white break-words">
-                                    <span class="text-sky-300">${escapeHtml(f.number)}</span>
-                                    <span class="text-slate-400 mx-1">:</span>
-                                    <span>${escapeHtml(rName)}</span>
-                                    <span class="text-slate-400 mx-1">&rarr;</span>
-                                    <span>${escapeHtml(obj)}</span>
+                    <article class="sfs-panel p-3.5 sm:p-4 space-y-3">
+                        <div onclick="toggleFlightRow('${escapeHtml(f.id)}')" class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 cursor-pointer">
+                            <div class="min-w-0">
+                                <div class="font-mono text-sm font-bold text-white break-words">
+                                    <span class="text-sky-300">${escapeHtml(f.number)}</span> : ${escapeHtml(getFlightRocketName(f))} &rarr; ${escapeHtml(getFlightObjectiveLabel(f))}
                                 </div>
                                 <div class="text-xs text-slate-400 mt-0.5">${escapeHtml(f.date || 'No date')}</div>
                             </div>
                             <div class="flex items-center gap-2 shrink-0">
                                 <span class="badge ${outcomeBadgeClass(f.outcome)}">${escapeHtml(f.outcome)}</span>
-                                <span class="text-xs text-slate-400" aria-hidden="true">${open ? '&#9660;' : '&#9654;'}</span>
-                            </div>
-                        </button>
-                        <div class="${open ? '' : 'hidden'} px-3.5 sm:px-4 pb-4 pt-3 border-t border-[#253042] space-y-3 bg-[#0e131b]/50">
-                            <p class="text-xs sm:text-sm text-slate-300 leading-relaxed break-words">${f.notes ? escapeHtml(f.notes) : '<span class="text-slate-400">No debrief notes recorded.</span>'}</p>
-                            ${imgUrl ? `
-                                <button type="button" data-action="lightbox-flight" data-id="${escapeHtml(f.id)}" class="block w-full sm:w-auto rounded-lg overflow-hidden border border-[#2d3b50] bg-[#0b0e14]" aria-label="View screenshot for ${escapeHtml(f.number)}">
-                                    <img src="${escapeHtml(imgUrl)}" alt="Flight ${escapeHtml(f.number)} screenshot" class="max-h-60 w-full sm:w-auto object-contain">
-                                </button>
-                            ` : ''}
-                            <div class="flex items-center gap-2 pt-1">
-                                <button type="button" data-action="edit-flight" data-id="${escapeHtml(f.id)}" class="sfs-btn px-4 py-2 text-xs">Edit Flight</button>
-                                <button type="button" data-action="delete-flight" data-id="${escapeHtml(f.id)}" class="sfs-btn sfs-btn-danger px-4 py-2 text-xs">Delete</button>
+                                <span class="text-xs text-slate-400">${open ? '▾' : '›'}</span>
                             </div>
                         </div>
+                        ${open ? `
+                            <div class="pt-3 border-t border-[#232e3f] space-y-3">
+                                ${f.notes ? `<p class="text-xs sm:text-sm text-slate-300 leading-relaxed break-words">${escapeHtml(f.notes)}</p>` : `<p class="text-xs text-slate-400">No debrief notes recorded.</p>`}
+                                ${imgSrc ? `
+                                    <div onclick="openLightbox('${escapeHtml(imgSrc)}', '${escapeHtml(f.number)}')" class="rounded-lg overflow-hidden border border-[#2d3b50] bg-[#0b0e14] max-h-60 cursor-pointer flex items-center justify-center">
+                                        <img src="${escapeHtml(imgSrc)}" alt="Mission screenshot" class="max-h-60 w-auto object-contain">
+                                    </div>
+                                ` : ''}
+                                <div class="flex items-center justify-end gap-2">
+                                    <button type="button" onclick="openFlightDrawer('${escapeHtml(f.id)}')" class="sfs-btn px-3 py-1.5 text-xs">Edit</button>
+                                    <button type="button" onclick="confirmDeleteFlight('${escapeHtml(f.id)}')" class="sfs-btn sfs-btn-danger px-3 py-1.5 text-xs">Delete</button>
+                                </div>
+                            </div>
+                        ` : ''}
                     </article>
                 `;
             }).join('');
         }
 
-        // =========================================================
-        // RENDER: SETTINGS & STORAGE ESTIMATE
-        // =========================================================
-        async function updateStorageEstimate() {
-            const el = document.getElementById('settingsStorageEstimate');
-            if (!el) return;
-            let mainKb = '0.0';
+        function getNextFlightNumber() {
+            const maxNum = state.flights.reduce((max, f) => Math.max(max, extractFlightNum(f.number)), 0);
+            return 'F-' + String(maxNum + 1).padStart(2, '0');
+        }
+
+        function openFlightDrawer(editId = null) {
+            const form = document.getElementById('flightForm');
+            form.reset();
+            pendingFlightImgData = null;
+            pendingFlightImgCleared = false;
+            document.getElementById('flightImgPreviewWrap').classList.add('hidden');
+            document.getElementById('flightImgPreview').src = '';
+
+            // Populate rockets
+            const rockets = state.machines.filter(m => m.category === 'Rockets');
+            const rocketSel = document.getElementById('flightRocketSelect');
+            rocketSel.innerHTML = rockets.length
+                ? rockets.map(r => `<option value="${escapeHtml(r.id)}">${escapeHtml(r.name)}</option>`).join('')
+                : `<option value="">(No rockets in inventory)</option>`;
+
+            // Populate payloads (non-rocket)
+            const payloads = state.machines.filter(m => m.category !== 'Rockets');
+            const assetSel = document.getElementById('flightAssetSelect');
+            assetSel.innerHTML = payloads.length
+                ? payloads.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.category)})</option>`).join('')
+                : `<option value="">(No payloads in inventory)</option>`;
+
+            // Populate stations
+            const stations = state.machines.filter(m => m.category === 'Stations');
+            const stSel = document.getElementById('flightStationSelect');
+            stSel.innerHTML = stations.length
+                ? stations.map(s => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)}</option>`).join('')
+                : `<option value="">(No stations in inventory)</option>`;
+
+            const existing = editId ? state.flights.find(f => f.id === editId) : null;
+            document.getElementById('flightEditId').value = existing ? existing.id : '';
+            document.getElementById('flightDrawerTitle').textContent = existing ? 'Edit Mission Flight' : 'Log Mission Flight';
+
+            if (existing) {
+                document.getElementById('flightNumber').value = existing.number || '';
+                document.getElementById('flightOutcome').value = existing.outcome || 'Success';
+                document.getElementById('flightDate').value = existing.date || '';
+                if (existing.rocketId) rocketSel.value = existing.rocketId;
+                document.getElementById('flightObjectiveType').value = existing.objectiveType || 'custom';
+                if (existing.assetId) assetSel.value = existing.assetId;
+                if (existing.stationId) stSel.value = existing.stationId;
+                document.getElementById('flightStationModule').value = existing.stationModule || '';
+                document.getElementById('flightSeqNumber').value = existing.seqNumber || 1;
+                document.getElementById('flightCustomObjective').value = existing.objectiveText || '';
+                document.getElementById('flightNotes').value = existing.notes || '';
+                if (existing.imgId && imageCache.has(existing.imgId)) {
+                    document.getElementById('flightImgPreview').src = imageCache.get(existing.imgId);
+                    document.getElementById('flightImgPreviewWrap').classList.remove('hidden');
+                }
+            } else {
+                document.getElementById('flightNumber').value = getNextFlightNumber();
+                document.getElementById('flightDate').value = new Date().toISOString().slice(0, 10);
+                document.getElementById('flightObjectiveType').value = payloads.length ? 'asset' : 'test';
+            }
+
+            updateFlightObjectiveUI();
+            document.getElementById('flightDrawer').classList.remove('hidden');
+            pushOverlay('flightDrawer', closeFlightDrawer);
+        }
+
+        function closeFlightDrawer() {
+            document.getElementById('flightDrawer').classList.add('hidden');
+            popOverlay('flightDrawer');
+        }
+
+        function updateFlightObjectiveUI() {
+            const t = document.getElementById('flightObjectiveType').value;
+            document.getElementById('objAssetBox').classList.toggle('hidden', t !== 'asset');
+            document.getElementById('objStationBox').classList.toggle('hidden', t !== 'station');
+            document.getElementById('objNumberBox').classList.toggle('hidden', t !== 'test' && t !== 'crew');
+            document.getElementById('objCustomBox').classList.toggle('hidden', t !== 'custom');
+            updateFlightPreview();
+        }
+
+        function computeFlightObjectiveText() {
+            const t = document.getElementById('flightObjectiveType').value;
+            if (t === 'asset') {
+                const id = document.getElementById('flightAssetSelect').value;
+                const m = state.machines.find(x => x.id === id);
+                return m ? m.name : 'Payload';
+            }
+            if (t === 'station') {
+                const id = document.getElementById('flightStationSelect').value;
+                const st = state.machines.find(x => x.id === id);
+                const mod = document.getElementById('flightStationModule').value.trim().toUpperCase();
+                const stName = st ? st.name : 'Station';
+                return mod ? `${stName} / ${mod}` : stName;
+            }
+            if (t === 'test') return `Test-${clampInt(document.getElementById('flightSeqNumber').value, 1, 999, 1)}`;
+            if (t === 'crew') return `Crew-${clampInt(document.getElementById('flightSeqNumber').value, 1, 999, 1)}`;
+            return document.getElementById('flightCustomObjective').value.trim() || 'Mission';
+        }
+
+        function updateFlightPreview() {
+            const num = document.getElementById('flightNumber').value.trim() || 'F-01';
+            const rId = document.getElementById('flightRocketSelect').value;
+            const r = state.machines.find(m => m.id === rId);
+            const rName = r ? r.name : 'Launch Vehicle';
+            const obj = computeFlightObjectiveText();
+            document.getElementById('flightPreviewText').textContent = `${num} : ${rName} → ${obj}`;
+
+            const editId = document.getElementById('flightEditId').value;
+            const dup = state.flights.some(f => f.number.toLowerCase() === num.toLowerCase() && f.id !== editId);
+            document.getElementById('flightDupWarning').classList.toggle('hidden', !dup);
+        }
+
+        async function handleFlightImageUpload(e) {
+            const file = e.target.files?.[0];
+            e.target.value = '';
+            if (!file) return;
+            const loader = document.getElementById('flightImgLoading');
+            loader.classList.remove('hidden');
             try {
-                const raw = localStorage.getItem(STORAGE_KEY) || '';
-                mainKb = ((raw.length * 2) / 1024).toFixed(1);
-            } catch {
-                el.textContent = 'Storage used: Unavailable in this browser';
+                const { dataUrl, originalBytes, finalBytes } = await compressImageFile(file, 1200, 0.82);
+                pendingFlightImgData = dataUrl;
+                pendingFlightImgCleared = false;
+                document.getElementById('flightImgPreview').src = dataUrl;
+                document.getElementById('flightImgPreviewWrap').classList.remove('hidden');
+                showToast(`Screenshot optimized (${formatBytes(originalBytes)} → ${formatBytes(finalBytes)}).`);
+            } catch (err) {
+                handleImageDecodeError(err);
+            } finally {
+                loader.classList.add('hidden');
+            }
+        }
+
+        function clearFlightImageSelection() {
+            pendingFlightImgData = null;
+            pendingFlightImgCleared = true;
+            document.getElementById('flightImgPreview').src = '';
+            document.getElementById('flightImgPreviewWrap').classList.add('hidden');
+        }
+
+        async function saveFlight(e) {
+            e.preventDefault();
+            const number = document.getElementById('flightNumber').value.trim();
+            if (!number) {
+                showToast('Please enter a flight number.', 'error');
                 return;
             }
-            const idbBytes = await getIDBTotalBytes();
-            const imgMb = (idbBytes / (1024 * 1024)).toFixed(2);
-            el.textContent = `Main data: ${mainKb} KB of ~5 MB · Images: ${imgMb} MB`;
+            const editId = document.getElementById('flightEditId').value;
+            const rocketId = document.getElementById('flightRocketSelect').value || null;
+            const rocket = rocketId ? state.machines.find(m => m.id === rocketId) : null;
+            const objectiveType = document.getElementById('flightObjectiveType').value;
+            const assetId = objectiveType === 'asset' ? (document.getElementById('flightAssetSelect').value || null) : null;
+            const asset = assetId ? state.machines.find(m => m.id === assetId) : null;
+            const stationId = objectiveType === 'station' ? (document.getElementById('flightStationSelect').value || null) : null;
+            const station = stationId ? state.machines.find(m => m.id === stationId) : null;
+
+            const prevFlights = deepClone(state.flights);
+            const target = editId ? state.flights.find(f => f.id === editId) : null;
+            const oldImgId = target?.imgId || null;
+            let newImgId = oldImgId;
+
+            if (pendingFlightImgData) {
+                newImgId = genId('img_f');
+                try {
+                    await saveImageToIDB(newImgId, pendingFlightImgData);
+                } catch {
+                    showToast('Failed to store screenshot in browser database.', 'error');
+                    return;
+                }
+            } else if (pendingFlightImgCleared) {
+                newImgId = null;
+            }
+
+            const record = {
+                id: target ? target.id : genId('f'),
+                number,
+                date: document.getElementById('flightDate').value || '',
+                outcome: document.getElementById('flightOutcome').value || 'Success',
+                rocketId,
+                rocketFallbackName: rocket ? rocket.name : (target?.rocketFallbackName || 'Launch Vehicle'),
+                objectiveType,
+                assetId,
+                assetFallbackName: asset ? asset.name : undefined,
+                stationId,
+                stationFallbackName: station ? station.name : undefined,
+                stationModule: objectiveType === 'station' ? document.getElementById('flightStationModule').value.trim().toUpperCase() : undefined,
+                seqNumber: (objectiveType === 'test' || objectiveType === 'crew') ? clampInt(document.getElementById('flightSeqNumber').value, 1, 999, 1) : undefined,
+                objectiveText: computeFlightObjectiveText(),
+                notes: document.getElementById('flightNotes').value.trim(),
+                imgId: newImgId
+            };
+
+            if (target) {
+                const idx = state.flights.findIndex(f => f.id === target.id);
+                state.flights[idx] = record;
+            } else {
+                state.flights.push(record);
+            }
+
+            const res = persistState();
+            if (!res.ok) {
+                state.flights = prevFlights;
+                if (newImgId && newImgId !== oldImgId) await deleteImageFromIDB(newImgId);
+                showToast(res.reason, 'error');
+                return;
+            }
+            if (oldImgId && oldImgId !== newImgId) await deleteImageFromIDB(oldImgId);
+
+            closeFlightDrawer();
+            renderAll();
+            updateStorageEstimate();
+            showToast(target ? `Updated ${number}.` : `Logged ${number}.`);
         }
 
-        function renderSettings() {
-            updateBackupStatusUI();
-            updateStorageEstimate();
-
-            document.getElementById('settingsCompanyName').value = state.agency.name || '';
-            const logoPrev = document.getElementById('settingsLogoPreview');
-            if (state.agency.logo) {
-                logoPrev.innerHTML = `<img src="${escapeHtml(state.agency.logo)}" alt="Agency logo" class="w-full h-full object-cover">`;
-            } else {
-                logoPrev.textContent = getInitials(state.agency.name);
-            }
-
-            const bannerPrev = document.getElementById('settingsBannerPreview');
-            const bannerUrl = state.agency.bannerImgId ? imageCache.get(state.agency.bannerImgId) : null;
-            const bannerPosY = clampInt(state.agency.bannerPositionY, 0, 100, 50);
-            const bannerPosControl = document.getElementById('bannerPosControl');
-            const bannerPosSlider = document.getElementById('bannerPosSlider');
-            const bannerPosValue = document.getElementById('bannerPosValue');
-            if (bannerUrl) {
-                bannerPrev.innerHTML = `<img src="${escapeHtml(bannerUrl)}" alt="Overview banner" class="w-full h-full object-cover" style="object-position: center ${bannerPosY}%;">`;
-                if (bannerPosControl) bannerPosControl.classList.remove('hidden');
-                if (bannerPosSlider) bannerPosSlider.value = bannerPosY;
-                if (bannerPosValue) bannerPosValue.textContent = `${bannerPosY}%`;
-            } else {
-                bannerPrev.innerHTML = `<span>No banner uploaded</span>`;
-                if (bannerPosControl) bannerPosControl.classList.add('hidden');
-            }
-
-            // Naming Tables
-            const sections = [
-                { key: 'rocketFamilies', title: 'Rocket Families', field1: 'name', field2: 'role', label1: 'Family', label2: 'Tier / Role' },
-                { key: 'rocketRoles', title: 'Rocket Config Codes', field1: 'code', field2: 'desc', label1: 'Code', label2: 'Description' },
-                { key: 'payloadRoles', title: 'Payload Roles', field1: 'name', field2: 'desc', label1: 'Role', label2: 'Function' },
-                { key: 'facilities', title: 'Station & Base Facilities', field1: 'name', field2: 'desc', label1: 'Facility', label2: 'Role' },
-                { key: 'modules', title: 'Station Module Codes', field1: 'code', field2: 'desc', label1: 'Code', label2: 'Function' },
-                { key: 'bodies', title: 'Celestial Body Codes', field1: 'code', field2: 'name', label1: 'Code', label2: 'Body / Orbit' }
-            ];
-
-            const container = document.getElementById('namingTablesContainer');
-            container.innerHTML = sections.map(sec => {
-                const k = sec.key;
-                const rows = state.naming[k] || [];
-                return `
-                    <div class="p-3.5 sm:p-4 rounded-lg bg-[#0e131b] border border-[#263244] space-y-2.5 flex flex-col">
-                        <h3 class="text-sm font-bold text-white">${escapeHtml(sec.title)}</h3>
-                        <div class="space-y-1.5 flex-1">
-                            ${rows.map((item, idx) => `
-                                <div class="flex items-center justify-between gap-2 py-1 border-b border-[#1b2433] text-xs">
-                                    <div class="min-w-0 flex-1 break-words">
-                                        <span class="font-mono font-bold text-sky-300 mr-2">${escapeHtml(item[sec.field1])}</span>
-                                        <span class="text-slate-300">${escapeHtml(item[sec.field2])}</span>
-                                    </div>
-                                    <button type="button" data-action="delete-naming" data-key="${k}" data-idx="${idx}" class="text-rose-300 hover:text-white px-2 py-1 shrink-0" aria-label="Delete ${escapeHtml(item[sec.field1])}">&times;</button>
-                                </div>
-                            `).join('')}
-                        </div>
-                        <div class="pt-2 border-t border-[#1e2838] flex flex-wrap sm:flex-nowrap gap-1.5">
-                            <label for="add_${k}_1" class="sr-only">${escapeHtml(sec.label1)}</label>
-                            <input id="add_${k}_1" type="text" placeholder="${escapeHtml(sec.label1)}" class="sfs-input py-1.5 text-xs w-20 sm:w-24 font-mono">
-                            <label for="add_${k}_2" class="sr-only">${escapeHtml(sec.label2)}</label>
-                            <input id="add_${k}_2" type="text" placeholder="${escapeHtml(sec.label2)}" class="sfs-input py-1.5 text-xs flex-1 min-w-0">
-                            <button type="button" data-action="add-naming" data-key="${k}" data-field1="${escapeHtml(sec.field1)}" data-field2="${escapeHtml(sec.field2)}" class="sfs-btn px-3 py-1.5 text-xs shrink-0">Add</button>
-                        </div>
-                    </div>
-                `;
-            }).join('');
+        function confirmDeleteFlight(id) {
+            const f = state.flights.find(x => x.id === id);
+            if (!f) return;
+            openConfirmModal({
+                title: 'Delete Flight Entry',
+                message: `Permanently delete flight "${f.number}" from the log?`,
+                confirmLabel: 'Delete',
+                isDanger: true,
+                onConfirm: async () => {
+                    const prev = deepClone(state.flights);
+                    const oldImgId = f.imgId;
+                    state.flights = state.flights.filter(x => x.id !== id);
+                    const res = persistState();
+                    if (!res.ok) {
+                        state.flights = prev;
+                        showToast(res.reason, 'error');
+                        return;
+                    }
+                    if (oldImgId) await deleteImageFromIDB(oldImgId);
+                    renderAll();
+                    updateStorageEstimate();
+                    showToast(`Deleted ${f.number}.`);
+                }
+            });
         }
 
         // =========================================================
-        // AGENCY IDENTITY HANDLERS
+        // SETTINGS: AGENCY IDENTITY, BANNER SLIDER & NAMING TABLES
         // =========================================================
         function saveCompanyName() {
-            const val = (document.getElementById('settingsCompanyName').value || '').trim();
-            if (!val) { showToast('Agency name cannot be empty.', 'warning'); return; }
+            const val = document.getElementById('settingsCompanyName').value.trim();
+            if (!val) {
+                showToast('Agency name cannot be empty.', 'error');
+                return;
+            }
             const prev = state.agency.name;
             state.agency.name = val;
             const res = persistState();
@@ -2844,7 +3404,7 @@
                 showToast(res.reason, 'error');
                 return;
             }
-            renderAll();
+            renderAgencyBranding();
             showToast('Agency name updated.');
         }
 
@@ -2855,7 +3415,7 @@
             const loader = document.getElementById('logoLoadingIndicator');
             loader.classList.remove('hidden');
             try {
-                const dataUrl = await compressImageFile(file, 256, 256, 0.85);
+                const { dataUrl, originalBytes, finalBytes } = await compressImageFile(file, 512, 0.85);
                 const prev = state.agency.logo;
                 state.agency.logo = dataUrl;
                 const res = persistState();
@@ -2865,7 +3425,8 @@
                     return;
                 }
                 renderAll();
-                showToast('Agency logo updated.');
+                updateStorageEstimate();
+                showToast(`Logo saved (${formatBytes(originalBytes)} → ${formatBytes(finalBytes)}).`);
             } catch (err) {
                 handleImageDecodeError(err);
             } finally {
@@ -2883,8 +3444,9 @@
                 showToast(res.reason, 'error');
                 return;
             }
-            renderAll();
-            showToast('Agency logo removed.');
+            renderAgencyBranding();
+            updateStorageEstimate();
+            showToast('Logo removed.');
         }
 
         async function handleBannerUpload(e) {
@@ -2894,7 +3456,7 @@
             const loader = document.getElementById('bannerLoadingIndicator');
             loader.classList.remove('hidden');
             try {
-                const dataUrl = await compressImageFile(file, 1280, 640, 0.82);
+                const { dataUrl, originalBytes, finalBytes } = await compressImageFile(file, 1600, 0.82);
                 const newId = genId('img_banner');
                 const oldId = state.agency.bannerImgId;
                 await saveImageToIDB(newId, dataUrl);
@@ -2908,7 +3470,8 @@
                 }
                 if (oldId) await deleteImageFromIDB(oldId);
                 renderAll();
-                showToast('Overview banner updated.');
+                updateStorageEstimate();
+                showToast(`Banner saved (${formatBytes(originalBytes)} → ${formatBytes(finalBytes)}).`);
             } catch (err) {
                 handleImageDecodeError(err);
             } finally {
@@ -2917,1170 +3480,308 @@
         }
 
         async function removeAgencyBanner() {
+            if (!state.agency.bannerImgId) return;
             const oldId = state.agency.bannerImgId;
-            if (!oldId) return;
-            const prevPos = state.agency.bannerPositionY;
             state.agency.bannerImgId = null;
             state.agency.bannerPositionY = 50;
             const res = persistState();
             if (!res.ok) {
                 state.agency.bannerImgId = oldId;
-                state.agency.bannerPositionY = prevPos;
                 showToast(res.reason, 'error');
                 return;
             }
             await deleteImageFromIDB(oldId);
             renderAll();
+            updateStorageEstimate();
             showToast('Overview banner removed.');
         }
 
         function previewBannerPosition(val) {
-            const pos = clampInt(val, 0, 100, 50);
-            const posValue = document.getElementById('bannerPosValue');
-            if (posValue) posValue.textContent = `${pos}%`;
-            const previewImg = document.querySelector('#settingsBannerPreview img');
-            if (previewImg) previewImg.style.objectPosition = `center ${pos}%`;
+            const posY = clampInt(val, 0, 100, 50);
+            document.getElementById('bannerPosValue').textContent = `${posY}%`;
             const heroImg = document.getElementById('overviewHeroImg');
-            if (heroImg && !heroImg.classList.contains('hidden')) {
-                heroImg.style.objectPosition = `center ${pos}%`;
-            }
+            if (heroImg) heroImg.style.objectPosition = `center ${posY}%`;
+            const previewImg = document.querySelector('#settingsBannerPreview img');
+            if (previewImg) previewImg.style.objectPosition = `center ${posY}%`;
         }
 
         function commitBannerPosition(val) {
-            const pos = clampInt(val, 0, 100, 50);
+            const posY = clampInt(val, 0, 100, 50);
             const prev = state.agency.bannerPositionY;
-            state.agency.bannerPositionY = pos;
+            state.agency.bannerPositionY = posY;
             const res = persistState();
             if (!res.ok) {
                 state.agency.bannerPositionY = prev;
-                const slider = document.getElementById('bannerPosSlider');
-                if (slider) slider.value = prev;
                 previewBannerPosition(prev);
+                document.getElementById('bannerPosSlider').value = String(prev);
                 showToast(res.reason, 'error');
                 return;
             }
-            previewBannerPosition(pos);
+            previewBannerPosition(posY);
         }
 
         function resetBannerPosition() {
-            const slider = document.getElementById('bannerPosSlider');
-            if (slider) slider.value = 50;
+            document.getElementById('bannerPosSlider').value = '50';
             commitBannerPosition(50);
+            showToast('Banner position centered.');
         }
 
-        // =========================================================
-        // MACHINE DRAWER & AUTO-NAMER
-        // =========================================================
-        function openMachineDrawer(editId = null) {
-            const form = document.getElementById('machineForm');
-            form.reset();
-            pendingMachineImgData = null;
-            pendingMachineImgCleared = false;
+        const NAMING_TABLE_DEFS = [
+            { key: 'rocketFamilies', title: 'Rocket Families', f1: 'name', f2: 'role', p1: 'e.g. Zenith', p2: 'Role description' },
+            { key: 'rocketRoles', title: 'Rocket Role Codes', f1: 'code', f2: 'desc', p1: 'e.g. S', p2: 'Role description' },
+            { key: 'payloadRoles', title: 'Payload / Probe Roles', f1: 'name', f2: 'desc', p1: 'e.g. Beacon', p2: 'Primary function' },
+            { key: 'facilities', title: 'Station & Base Facilities', f1: 'name', f2: 'desc', p1: 'e.g. Outpost', p2: 'Facility role' },
+            { key: 'modules', title: 'Station Module Codes', f1: 'code', f2: 'desc', p1: 'e.g. SOLAR', p2: 'Module purpose' },
+            { key: 'bodies', title: 'Celestial Body Codes', f1: 'code', f2: 'name', p1: 'e.g. Ph', p2: 'Body / Orbit name' }
+        ];
 
-            const catSel = document.getElementById('machineCategory');
-            catSel.innerHTML = getAllCategories().map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
+        function renderSettings() {
+            document.getElementById('settingsCompanyName').value = state.agency.name || '';
+            renderAgencyBranding();
+            updateBackupStatusUI();
+            updateStorageEstimate();
 
-            const bodySel = document.getElementById('machineTargetBody');
-            bodySel.innerHTML = (state.naming.bodies || []).map(b => `<option value="${escapeHtml(b.code)}">${escapeHtml(b.name)} (${escapeHtml(b.code)})</option>`).join('');
-
-            const editInput = document.getElementById('machineEditId');
-            const title = document.getElementById('machineDrawerTitle');
-            const manualToggle = document.getElementById('machineManualToggle');
-            const previewWrap = document.getElementById('machineImgPreviewWrap');
-            const previewImg = document.getElementById('machineImgPreview');
-
-            if (editId) {
-                const m = state.machines.find(x => x.id === editId);
-                if (!m) return;
-                title.textContent = 'Edit Space Machine';
-                editInput.value = m.id;
-                catSel.value = m.category;
-                document.getElementById('machineStatus').value = m.status;
-                if (m.body) bodySel.value = m.body;
-                document.getElementById('rocketStages').value = m.stages || 3;
-                document.getElementById('rocketPayloadNote').value = m.payloadNote || '';
-                document.getElementById('stationTotalPorts').value = m.totalPorts ?? 4;
-                document.getElementById('stationOccupiedPorts').value = m.occupiedPorts ?? 0;
-                document.getElementById('machineNotes').value = m.notes || '';
-                manualToggle.checked = true;
-                document.getElementById('machineManualName').value = m.name;
-
-                const imgUrl = m.imgId ? imageCache.get(m.imgId) : null;
-                if (imgUrl) {
-                    previewImg.src = imgUrl;
-                    previewWrap.classList.remove('hidden');
-                } else {
-                    previewWrap.classList.add('hidden');
-                }
-            } else {
-                title.textContent = 'Add Space Machine';
-                editInput.value = '';
-                catSel.value = activeInventoryCategory !== 'ALL' ? activeInventoryCategory : 'Rockets';
-                manualToggle.checked = false;
-                previewWrap.classList.add('hidden');
-            }
-
-            updateMachineAutoNamerUI();
-            toggleMachineManualMode();
-            document.getElementById('machineDrawer').classList.remove('hidden');
-            pushOverlay('machineDrawer', closeMachineDrawer);
-        }
-
-        function closeMachineDrawer() {
-            document.getElementById('machineDrawer').classList.add('hidden');
-            popOverlay('machineDrawer');
-        }
-
-        function toggleMachineManualMode() {
-            const isManual = document.getElementById('machineManualToggle').checked;
-            document.getElementById('machineAutoNamerBox').classList.toggle('hidden', isManual);
-            document.getElementById('machineManualBox').classList.toggle('hidden', !isManual);
-            updateMachinePreview();
-        }
-
-        function updateMachineAutoNamerUI() {
-            const cat = document.getElementById('machineCategory').value;
-            document.getElementById('rocketExtraFields').classList.toggle('hidden', cat !== 'Rockets');
-            document.getElementById('stationExtraFields').classList.toggle('hidden', cat !== 'Stations');
-            document.getElementById('machineBodyField').classList.toggle('hidden', cat === 'Rockets');
-
-            const fieldsEl = document.getElementById('machineAutoNamerFields');
-            if (cat === 'Rockets') {
-                const famOpts = (state.naming.rocketFamilies || []).map(f => `<option value="${escapeHtml(f.name)}">${escapeHtml(f.name)}</option>`).join('');
-                const roleOpts = (state.naming.rocketRoles || []).map(r => `<option value="${escapeHtml(r.code)}">${escapeHtml(r.code)} — ${escapeHtml(r.desc)}</option>`).join('');
-                fieldsEl.innerHTML = `
-                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                        <div>
-                            <label for="anFamily" class="block text-xs text-slate-400 mb-1">Family</label>
-                            <select id="anFamily" onchange="updateMachinePreview()" class="sfs-select">${famOpts}</select>
+            const container = document.getElementById('namingTablesContainer');
+            container.innerHTML = NAMING_TABLE_DEFS.map(def => {
+                const items = state.naming[def.key] || [];
+                return `
+                    <div class="p-4 rounded-lg bg-[#0e131b] border border-[#232e3f] space-y-3">
+                        <h3 class="text-sm font-bold text-white">${escapeHtml(def.title)}</h3>
+                        <div class="space-y-1.5 max-h-48 overflow-y-auto">
+                            ${items.map((item, idx) => `
+                                <div class="flex items-center justify-between gap-2 text-xs p-2 rounded bg-[#121824] border border-[#1e2838]">
+                                    <div class="min-w-0 truncate">
+                                        <span class="font-mono font-bold text-sky-300">${escapeHtml(item[def.f1])}</span>
+                                        <span class="text-slate-400 ml-1">${escapeHtml(item[def.f2])}</span>
+                                    </div>
+                                    <button type="button" onclick="removeNamingItem('${def.key}', ${idx})" class="text-slate-400 hover:text-rose-300 px-1.5 shrink-0" aria-label="Remove item">&times;</button>
+                                </div>
+                            `).join('')}
                         </div>
-                        <div>
-                            <label for="anGen" class="block text-xs text-slate-400 mb-1">Gen #</label>
-                            <input id="anGen" type="number" min="1" max="99" value="1" oninput="updateMachinePreview()" class="sfs-input font-mono">
-                        </div>
-                        <div>
-                            <label for="anBoosters" class="block text-xs text-slate-400 mb-1">Boosters</label>
-                            <select id="anBoosters" onchange="updateMachinePreview()" class="sfs-select">
-                                <option value="0">0</option>
-                                <option value="2" selected>2</option>
-                                <option value="4">4</option>
-                                <option value="6">6</option>
-                            </select>
-                        </div>
-                    </div>
-                    <div>
-                        <label for="anRoleCode" class="block text-xs text-slate-400 mb-1">Role Code</label>
-                        <select id="anRoleCode" onchange="updateMachinePreview()" class="sfs-select">${roleOpts}</select>
-                    </div>
-                `;
-            } else if (cat === 'Stations') {
-                const facOpts = (state.naming.facilities || []).map(f => `<option value="${escapeHtml(f.name)}">${escapeHtml(f.name)}</option>`).join('');
-                const bodyOpts = (state.naming.bodies || []).map(b => `<option value="${escapeHtml(b.code)}">${escapeHtml(b.code)} (${escapeHtml(b.name)})</option>`).join('');
-                const nextNum = state.machines.filter(m => m.category === 'Stations').length + 1;
-                fieldsEl.innerHTML = `
-                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                        <div>
-                            <label for="anFacility" class="block text-xs text-slate-400 mb-1">Facility</label>
-                            <select id="anFacility" onchange="updateMachinePreview()" class="sfs-select">${facOpts}</select>
-                        </div>
-                        <div>
-                            <label for="anStBody" class="block text-xs text-slate-400 mb-1">Body Tag</label>
-                            <select id="anStBody" onchange="updateMachinePreview()" class="sfs-select">
-                                <option value="">None (Earth)</option>
-                                ${bodyOpts}
-                            </select>
-                        </div>
-                        <div>
-                            <label for="anStNum" class="block text-xs text-slate-400 mb-1">Number</label>
-                            <input id="anStNum" type="number" min="1" max="99" value="${nextNum}" oninput="updateMachinePreview()" class="sfs-input font-mono">
+                        <div class="flex flex-col sm:flex-row gap-2 pt-1">
+                            <input id="nt_${def.key}_1" type="text" placeholder="${escapeHtml(def.p1)}" class="sfs-input py-1.5 text-xs font-mono sm:w-24 shrink-0">
+                            <input id="nt_${def.key}_2" type="text" placeholder="${escapeHtml(def.p2)}" class="sfs-input py-1.5 text-xs flex-1 min-w-0">
+                            <button type="button" onclick="addNamingItem('${def.key}')" class="sfs-btn px-3 py-1.5 text-xs shrink-0">Add</button>
                         </div>
                     </div>
                 `;
-            } else {
-                const roleOpts = (state.naming.payloadRoles || []).map(r => `<option value="${escapeHtml(r.name)}">${escapeHtml(r.name)}</option>`).join('');
-                const bodyOpts = (state.naming.bodies || []).map(b => `<option value="${escapeHtml(b.code)}">${escapeHtml(b.code)} — ${escapeHtml(b.name)}</option>`).join('');
-                const nextNum = String(state.machines.filter(m => m.category === cat).length + 1).padStart(2, '0');
-                fieldsEl.innerHTML = `
-                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                        <div>
-                            <label for="anPayloadRole" class="block text-xs text-slate-400 mb-1">Role</label>
-                            <select id="anPayloadRole" onchange="updateMachinePreview()" class="sfs-select">${roleOpts}</select>
-                        </div>
-                        <div>
-                            <label for="anPayloadBody" class="block text-xs text-slate-400 mb-1">Body</label>
-                            <select id="anPayloadBody" onchange="syncBodyFromAutoNamer()" class="sfs-select">${bodyOpts}</select>
-                        </div>
-                        <div>
-                            <label for="anPayloadNum" class="block text-xs text-slate-400 mb-1">Number</label>
-                            <input id="anPayloadNum" type="text" value="${nextNum}" oninput="updateMachinePreview()" class="sfs-input font-mono">
-                        </div>
-                    </div>
-                `;
-            }
-            updateMachinePreview();
+            }).join('');
         }
 
-        function syncBodyFromAutoNamer() {
-            const pb = document.getElementById('anPayloadBody');
-            if (pb) document.getElementById('machineTargetBody').value = pb.value;
-            updateMachinePreview();
-        }
-
-        function computeMachineName() {
-            if (document.getElementById('machineManualToggle').checked) {
-                return (document.getElementById('machineManualName').value || '').trim();
-            }
-            const cat = document.getElementById('machineCategory').value;
-            if (cat === 'Rockets') {
-                const fam = document.getElementById('anFamily')?.value || 'Arc';
-                const gen = document.getElementById('anGen')?.value || '1';
-                const bst = document.getElementById('anBoosters')?.value || '0';
-                const role = document.getElementById('anRoleCode')?.value || 'L';
-                return `${fam} ${gen}-${bst}${role}`;
-            }
-            if (cat === 'Stations') {
-                const fac = document.getElementById('anFacility')?.value || 'Perch';
-                const b = document.getElementById('anStBody')?.value || '';
-                const num = document.getElementById('anStNum')?.value || '1';
-                return b ? `${fac} ${b}-${num}` : `${fac} ${num}`;
-            }
-            const role = document.getElementById('anPayloadRole')?.value || 'Relay';
-            const b = document.getElementById('anPayloadBody')?.value || 'E';
-            const num = (document.getElementById('anPayloadNum')?.value || '01').trim();
-            return `${role} ${b}-${num}`;
-        }
-
-        function updateMachinePreview() {
-            const name = computeMachineName() || 'Unnamed Craft';
-            document.getElementById('machineNamePreview').textContent = name;
-            const editId = document.getElementById('machineEditId').value;
-            const isDup = state.machines.some(m => m.id !== editId && m.name.toLowerCase() === name.toLowerCase());
-            document.getElementById('machineDupWarning').classList.toggle('hidden', !isDup);
-        }
-
-        async function handleMachineImageUpload(e) {
-            const file = e.target.files?.[0];
-            e.target.value = '';
-            if (!file) return;
-            const loader = document.getElementById('machineImgLoading');
-            loader.classList.remove('hidden');
-            try {
-                const dataUrl = await compressImageFile(file, 960, 640, 0.82);
-                pendingMachineImgData = dataUrl;
-                pendingMachineImgCleared = false;
-                document.getElementById('machineImgPreview').src = dataUrl;
-                document.getElementById('machineImgPreviewWrap').classList.remove('hidden');
-            } catch (err) {
-                handleImageDecodeError(err);
-            } finally {
-                loader.classList.add('hidden');
-            }
-        }
-
-        function clearMachineImageSelection() {
-            pendingMachineImgData = null;
-            pendingMachineImgCleared = true;
-            document.getElementById('machineImgPreview').src = '';
-            document.getElementById('machineImgPreviewWrap').classList.add('hidden');
-        }
-
-        async function saveMachine(e) {
-            e.preventDefault();
-            const name = computeMachineName();
-            if (!name) { showToast('Please enter a valid designation.', 'warning'); return; }
-
-            const editId = document.getElementById('machineEditId').value;
-            const cat = document.getElementById('machineCategory').value;
-            const status = document.getElementById('machineStatus').value;
-            const body = document.getElementById('machineTargetBody').value || 'E';
-            const notes = (document.getElementById('machineNotes').value || '').trim();
-            const stages = clampInt(document.getElementById('rocketStages').value, 1, 10, 3);
-            const payloadNote = (document.getElementById('rocketPayloadNote').value || '').trim();
-            const totalPorts = clampInt(document.getElementById('stationTotalPorts').value, 0, 50, 4);
-            const occupiedPorts = clampInt(document.getElementById('stationOccupiedPorts').value, 0, totalPorts, 0);
-
-            const snapshot = deepClone(state);
-            let newImgId = null;
-            let oldImgIdToDelete = null;
-
-            try {
-                if (pendingMachineImgData) {
-                    newImgId = genId('img_m');
-                    await saveImageToIDB(newImgId, pendingMachineImgData);
-                }
-
-                if (editId) {
-                    const m = state.machines.find(x => x.id === editId);
-                    if (!m) return;
-                    if (newImgId) {
-                        oldImgIdToDelete = m.imgId;
-                        m.imgId = newImgId;
-                    } else if (pendingMachineImgCleared && m.imgId) {
-                        oldImgIdToDelete = m.imgId;
-                        m.imgId = null;
-                    }
-                    m.category = cat;
-                    m.name = name;
-                    m.status = status;
-                    m.body = body;
-                    m.notes = notes;
-                    if (cat === 'Rockets') {
-                        m.stages = stages;
-                        m.payloadNote = payloadNote;
-                    } else if (cat === 'Stations') {
-                        m.totalPorts = totalPorts;
-                        m.occupiedPorts = occupiedPorts;
-                        if (!Array.isArray(m.modules)) m.modules = [];
-                    }
-                } else {
-                    const obj = {
-                        id: genId('m'),
-                        category: cat,
-                        name,
-                        status,
-                        body,
-                        notes,
-                        imgId: newImgId
-                    };
-                    if (cat === 'Rockets') {
-                        obj.stages = stages;
-                        obj.payloadNote = payloadNote;
-                    } else if (cat === 'Stations') {
-                        obj.totalPorts = totalPorts;
-                        obj.occupiedPorts = occupiedPorts;
-                        obj.modules = [];
-                    }
-                    state.machines.push(obj);
-                }
-
-                const res = persistState();
-                if (!res.ok) {
-                    state = snapshot;
-                    if (newImgId) await deleteImageFromIDB(newImgId);
-                    showToast(res.reason, 'error');
-                    return;
-                }
-                if (oldImgIdToDelete) await deleteImageFromIDB(oldImgIdToDelete);
-                closeMachineDrawer();
-                renderAll();
-                showToast(editId ? `Updated ${name}.` : `Added ${name} to inventory.`);
-            } catch {
-                state = snapshot;
-                if (newImgId) await deleteImageFromIDB(newImgId);
-                showToast('Failed to save machine image.', 'error');
-            }
-        }
-
-        // =========================================================
-        // FLIGHT DRAWER
-        // =========================================================
-        function nextFlightNumber() {
-            let max = 0;
-            state.flights.forEach(f => {
-                const n = flightNumValue(f.number);
-                if (n > max) max = n;
-            });
-            return 'F-' + String(max + 1).padStart(2, '0');
-        }
-
-        function openFlightDrawer(editId = null) {
-            const form = document.getElementById('flightForm');
-            form.reset();
-            pendingFlightImgData = null;
-            pendingFlightImgCleared = false;
-
-            const rockets = state.machines.filter(m => m.category === 'Rockets');
-            const rocketSel = document.getElementById('flightRocketSelect');
-            rocketSel.innerHTML = rockets.length
-                ? rockets.map(r => `<option value="${escapeHtml(r.id)}">${escapeHtml(r.name)}</option>`).join('')
-                : `<option value="">No rockets in inventory</option>`;
-
-            const payloads = state.machines.filter(m => m.category !== 'Rockets' && m.category !== 'Stations');
-            const assetSel = document.getElementById('flightAssetSelect');
-            assetSel.innerHTML = payloads.length
-                ? payloads.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.category)})</option>`).join('')
-                : `<option value="">No payloads in inventory</option>`;
-
-            const stations = state.machines.filter(m => m.category === 'Stations');
-            const stSel = document.getElementById('flightStationSelect');
-            stSel.innerHTML = stations.length
-                ? stations.map(s => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)}</option>`).join('')
-                : `<option value="">No stations in inventory</option>`;
-
-            const previewWrap = document.getElementById('flightImgPreviewWrap');
-            const previewImg = document.getElementById('flightImgPreview');
-
-            if (editId) {
-                const f = state.flights.find(x => x.id === editId);
-                if (!f) return;
-                document.getElementById('flightDrawerTitle').textContent = 'Edit Mission Flight';
-                document.getElementById('flightEditId').value = f.id;
-                document.getElementById('flightNumber').value = f.number;
-                document.getElementById('flightOutcome').value = VALID_OUTCOMES.includes(f.outcome) ? f.outcome : 'Unknown';
-                document.getElementById('flightDate').value = f.date || '';
-                if (f.rocketId && rockets.some(r => r.id === f.rocketId)) {
-                    rocketSel.value = f.rocketId;
-                }
-                document.getElementById('flightObjectiveType').value = f.objectiveType || 'custom';
-                if (f.objectiveType === 'asset' && f.assetId) assetSel.value = f.assetId;
-                if (f.objectiveType === 'station') {
-                    if (f.stationId) stSel.value = f.stationId;
-                    document.getElementById('flightStationModule').value = f.stationModule || '';
-                }
-                if (f.objectiveType === 'test' || f.objectiveType === 'crew') {
-                    document.getElementById('flightSeqNumber').value = f.seqNumber || 1;
-                }
-                if (f.objectiveType === 'custom') {
-                    document.getElementById('flightCustomObjective').value = f.objectiveText || '';
-                }
-                document.getElementById('flightNotes').value = f.notes || '';
-
-                const imgUrl = f.imgId ? imageCache.get(f.imgId) : null;
-                if (imgUrl) {
-                    previewImg.src = imgUrl;
-                    previewWrap.classList.remove('hidden');
-                } else {
-                    previewWrap.classList.add('hidden');
-                }
-            } else {
-                document.getElementById('flightDrawerTitle').textContent = 'Log Mission Flight';
-                document.getElementById('flightEditId').value = '';
-                document.getElementById('flightNumber').value = nextFlightNumber();
-                document.getElementById('flightOutcome').value = 'Success';
-                document.getElementById('flightDate').value = new Date().toISOString().slice(0, 10);
-                document.getElementById('flightObjectiveType').value = payloads.length ? 'asset' : 'test';
-                previewWrap.classList.add('hidden');
-            }
-
-            updateFlightObjectiveUI();
-            document.getElementById('flightDrawer').classList.remove('hidden');
-            pushOverlay('flightDrawer', closeFlightDrawer);
-        }
-
-        function closeFlightDrawer() {
-            document.getElementById('flightDrawer').classList.add('hidden');
-            popOverlay('flightDrawer');
-        }
-
-        function updateFlightObjectiveUI() {
-            const type = document.getElementById('flightObjectiveType').value;
-            document.getElementById('objAssetBox').classList.toggle('hidden', type !== 'asset');
-            document.getElementById('objStationBox').classList.toggle('hidden', type !== 'station');
-            document.getElementById('objNumberBox').classList.toggle('hidden', type !== 'test' && type !== 'crew');
-            document.getElementById('objCustomBox').classList.toggle('hidden', type !== 'custom');
-            updateFlightPreview();
-        }
-
-        function computeFlightObjectiveText() {
-            const type = document.getElementById('flightObjectiveType').value;
-            if (type === 'asset') {
-                const id = document.getElementById('flightAssetSelect').value;
-                const m = state.machines.find(x => x.id === id);
-                return m ? m.name : 'Payload';
-            }
-            if (type === 'station') {
-                const id = document.getElementById('flightStationSelect').value;
-                const st = state.machines.find(x => x.id === id);
-                const mod = (document.getElementById('flightStationModule').value || 'CORE-01').trim();
-                return `${st ? st.name : 'Station'} / ${mod}`;
-            }
-            if (type === 'test') return `Test-${clampInt(document.getElementById('flightSeqNumber').value, 1, 999, 1)}`;
-            if (type === 'crew') return `Crew-${clampInt(document.getElementById('flightSeqNumber').value, 1, 999, 1)}`;
-            return (document.getElementById('flightCustomObjective').value || 'Custom Mission').trim();
-        }
-
-        function updateFlightPreview() {
-            const num = (document.getElementById('flightNumber').value || 'F-01').trim();
-            const rId = document.getElementById('flightRocketSelect').value;
-            const r = state.machines.find(x => x.id === rId);
-            const rName = r ? r.name : 'Unassigned Rocket';
-            const obj = computeFlightObjectiveText();
-            document.getElementById('flightPreviewText').textContent = `${num} : ${rName} → ${obj}`;
-
-            const editId = document.getElementById('flightEditId').value;
-            const isDup = state.flights.some(f => f.id !== editId && f.number.toLowerCase() === num.toLowerCase());
-            document.getElementById('flightDupWarning').classList.toggle('hidden', !isDup);
-        }
-
-        async function handleFlightImageUpload(e) {
-            const file = e.target.files?.[0];
-            e.target.value = '';
-            if (!file) return;
-            const loader = document.getElementById('flightImgLoading');
-            loader.classList.remove('hidden');
-            try {
-                const dataUrl = await compressImageFile(file, 1280, 720, 0.8);
-                pendingFlightImgData = dataUrl;
-                pendingFlightImgCleared = false;
-                document.getElementById('flightImgPreview').src = dataUrl;
-                document.getElementById('flightImgPreviewWrap').classList.remove('hidden');
-            } catch (err) {
-                handleImageDecodeError(err);
-            } finally {
-                loader.classList.add('hidden');
-            }
-        }
-
-        function clearFlightImageSelection() {
-            pendingFlightImgData = null;
-            pendingFlightImgCleared = true;
-            document.getElementById('flightImgPreview').src = '';
-            document.getElementById('flightImgPreviewWrap').classList.add('hidden');
-        }
-
-        async function saveFlight(e) {
-            e.preventDefault();
-            const num = (document.getElementById('flightNumber').value || '').trim();
-            if (!num) { showToast('Flight number is required.', 'warning'); return; }
-
-            const editId = document.getElementById('flightEditId').value;
-            const rId = document.getElementById('flightRocketSelect').value || null;
-            const rObj = state.machines.find(x => x.id === rId);
-            const objType = document.getElementById('flightObjectiveType').value;
-            const outcome = document.getElementById('flightOutcome').value;
-            const date = document.getElementById('flightDate').value || '';
-            const notes = (document.getElementById('flightNotes').value || '').trim();
-
-            const payloadData = {
-                number: num,
-                date,
-                rocketId: rId,
-                rocketFallbackName: rObj ? rObj.name : 'Unassigned Rocket',
-                objectiveType: objType,
-                objectiveText: computeFlightObjectiveText(),
-                outcome,
-                notes
-            };
-            if (objType === 'asset') {
-                const aId = document.getElementById('flightAssetSelect').value || null;
-                const aObj = state.machines.find(x => x.id === aId);
-                payloadData.assetId = aId;
-                payloadData.assetFallbackName = aObj ? aObj.name : 'Payload';
-            } else if (objType === 'station') {
-                const sId = document.getElementById('flightStationSelect').value || null;
-                const sObj = state.machines.find(x => x.id === sId);
-                payloadData.stationId = sId;
-                payloadData.stationFallbackName = sObj ? sObj.name : 'Station';
-                payloadData.stationModule = (document.getElementById('flightStationModule').value || 'CORE-01').trim();
-            } else if (objType === 'test' || objType === 'crew') {
-                payloadData.seqNumber = clampInt(document.getElementById('flightSeqNumber').value, 1, 999, 1);
-            }
-
-            const snapshot = deepClone(state);
-            let newImgId = null;
-            let oldImgIdToDelete = null;
-
-            try {
-                if (pendingFlightImgData) {
-                    newImgId = genId('img_f');
-                    await saveImageToIDB(newImgId, pendingFlightImgData);
-                }
-
-                if (editId) {
-                    const idx = state.flights.findIndex(x => x.id === editId);
-                    if (idx === -1) return;
-                    const prev = state.flights[idx];
-                    let imgId = prev.imgId || null;
-                    if (newImgId) {
-                        oldImgIdToDelete = prev.imgId;
-                        imgId = newImgId;
-                    } else if (pendingFlightImgCleared && prev.imgId) {
-                        oldImgIdToDelete = prev.imgId;
-                        imgId = null;
-                    }
-                    state.flights[idx] = Object.assign({ id: prev.id, imgId }, payloadData);
-                } else {
-                    state.flights.push(Object.assign({ id: genId('f'), imgId: newImgId }, payloadData));
-                }
-
-                const res = persistState();
-                if (!res.ok) {
-                    state = snapshot;
-                    if (newImgId) await deleteImageFromIDB(newImgId);
-                    showToast(res.reason, 'error');
-                    return;
-                }
-                if (oldImgIdToDelete) await deleteImageFromIDB(oldImgIdToDelete);
-                closeFlightDrawer();
-                renderAll();
-                showToast(editId ? `Updated flight ${num}.` : `Logged flight ${num}.`);
-            } catch {
-                state = snapshot;
-                if (newImgId) await deleteImageFromIDB(newImgId);
-                showToast('Failed to save flight screenshot.', 'error');
-            }
-        }
-
-        // =========================================================
-        // MODALS: CATEGORY, CONFIRM, ONBOARDING, LIGHTBOX
-        // =========================================================
-        function openCategoryModal() {
-            document.getElementById('newCategoryNameInput').value = '';
-            document.getElementById('categoryModal').classList.remove('hidden');
-            pushOverlay('categoryModal', closeCategoryModal);
-        }
-        function closeCategoryModal() {
-            document.getElementById('categoryModal').classList.add('hidden');
-            popOverlay('categoryModal');
-        }
-        function addCustomCategory() {
-            const val = (document.getElementById('newCategoryNameInput').value || '').trim();
-            if (!val) { showToast('Enter a category name.', 'warning'); return; }
-            if (getAllCategories().some(c => c.toLowerCase() === val.toLowerCase())) {
-                showToast('That category already exists.', 'warning');
+        function addNamingItem(key) {
+            const def = NAMING_TABLE_DEFS.find(d => d.key === key);
+            if (!def) return;
+            const v1 = document.getElementById(`nt_${key}_1`).value.trim();
+            const v2 = document.getElementById(`nt_${key}_2`).value.trim();
+            if (!v1) {
+                showToast('Enter a code or name first.', 'error');
                 return;
             }
-            const snapshot = deepClone(state);
-            state.customCategories.push(val);
+            state.naming[key].push({ [def.f1]: v1, [def.f2]: v2 || v1 });
             const res = persistState();
-            if (!res.ok) { state = snapshot; showToast(res.reason, 'error'); return; }
-            activeInventoryCategory = val;
-            closeCategoryModal();
-            renderInventory();
-            showToast(`Added category "${val}".`);
+            if (!res.ok) {
+                state.naming[key].pop();
+                showToast(res.reason, 'error');
+                return;
+            }
+            renderSettings();
+            showToast(`Added "${v1}" to ${def.title}.`);
         }
 
-        function openConfirmModal(title, message, btnText, callback) {
-            document.getElementById('confirmTitle').textContent = title;
-            document.getElementById('confirmMessage').textContent = message;
-            const btn = document.getElementById('confirmActionBtn');
-            btn.textContent = btnText || 'Confirm';
-            confirmCallback = callback;
-            document.getElementById('confirmModal').classList.remove('hidden');
-            pushOverlay('confirmModal', closeConfirmModal);
+        function removeNamingItem(key, idx) {
+            const list = state.naming[key];
+            if (!Array.isArray(list) || list.length <= 1) {
+                showToast('Keep at least one entry in each naming table.', 'error');
+                return;
+            }
+            const prev = deepClone(list);
+            list.splice(idx, 1);
+            const res = persistState();
+            if (!res.ok) {
+                state.naming[key] = prev;
+                showToast(res.reason, 'error');
+                return;
+            }
+            renderSettings();
         }
-        function closeConfirmModal() {
-            document.getElementById('confirmModal').classList.add('hidden');
-            confirmCallback = null;
-            popOverlay('confirmModal');
+
+        // =========================================================
+        // BACKUP EXPORT, IMPORT & RESET / ONBOARDING
+        // =========================================================
+        async function exportAgencyJSON() {
+            const bundle = deepClone(state);
+            bundle.embeddedImages = {};
+            const ids = new Set();
+            if (bundle.agency?.bannerImgId) ids.add(bundle.agency.bannerImgId);
+            (bundle.machines || []).forEach(m => { if (m.imgId) ids.add(m.imgId); });
+            (bundle.flights || []).forEach(f => { if (f.imgId) ids.add(f.imgId); });
+
+            for (const id of ids) {
+                const data = await getImageFromIDB(id);
+                if (data) bundle.embeddedImages[id] = data;
+            }
+
+            const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            const slug = (state.agency.name || 'sfs-agency').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+            a.href = url;
+            a.download = `${slug || 'sfs-agency'}-backup-${new Date().toISOString().slice(0, 10)}.json`;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+            state.meta.lastBackupAt = new Date().toISOString();
+            state.meta.changesSinceBackup = 0;
+            persistState(false);
+            showToast('JSON backup exported.');
         }
-        document.getElementById('confirmActionBtn').addEventListener('click', () => {
-            const cb = confirmCallback;
-            closeConfirmModal();
-            if (typeof cb === 'function') cb();
-        });
+
+        async function handleImportFile(e) {
+            const file = e.target.files?.[0];
+            e.target.value = '';
+            if (!file) return;
+            try {
+                const text = await file.text();
+                const parsed = JSON.parse(text);
+                if (!parsed || typeof parsed !== 'object' || !parsed.agency) {
+                    showToast('Invalid backup file format.', 'error');
+                    return;
+                }
+                const embedded = parsed.embeddedImages && typeof parsed.embeddedImages === 'object' ? parsed.embeddedImages : {};
+                delete parsed.embeddedImages;
+
+                const nextState = migrateState(parsed);
+                await clearAllImagesFromIDB();
+                for (const [id, dataUrl] of Object.entries(embedded)) {
+                    if (isSafeId(id) && typeof dataUrl === 'string' && dataUrl.startsWith('data:image/')) {
+                        await saveImageToIDB(id, dataUrl);
+                    }
+                }
+                await migrateInlineImagesToIDB(nextState);
+                state = nextState;
+                const res = persistState(false);
+                if (!res.ok) {
+                    showToast(res.reason, 'error');
+                    return;
+                }
+                await hydrateImageCache();
+                renderAll();
+                updateStorageEstimate();
+                showToast(`Imported agency "${state.agency.name}".`);
+            } catch {
+                showToast('Could not read backup JSON file.', 'error');
+            }
+        }
 
         function openOnboardingModal() {
-            document.getElementById('onboardingAgencyName').value = state.isDemo ? '' : (state.agency.name || '');
+            document.getElementById('onboardingAgencyName').value = '';
             document.getElementById('onboardingModal').classList.remove('hidden');
             pushOverlay('onboardingModal', closeOnboardingModal);
         }
+
         function closeOnboardingModal() {
             document.getElementById('onboardingModal').classList.add('hidden');
             popOverlay('onboardingModal');
         }
+
         async function startFreshAgency() {
-            const name = (document.getElementById('onboardingAgencyName').value || '').trim() || 'My Space Agency';
-            const snapshot = deepClone(state);
-            state = createFreshState(name);
-            const res = persistState(false);
-            if (!res.ok) { state = snapshot; showToast(res.reason, 'error'); return; }
+            const name = document.getElementById('onboardingAgencyName').value.trim() || 'My Space Agency';
             await clearAllImagesFromIDB();
-            activeInventoryCategory = 'ALL';
+            state = createFreshState(name);
+            persistState(false);
             closeOnboardingModal();
+            switchTab('overview');
             renderAll();
+            updateStorageEstimate();
             showToast(`Welcome to ${name}!`);
         }
+
         async function startDemoAgency() {
-            const snapshot = deepClone(state);
-            state = createDemoState();
-            const res = persistState(false);
-            if (!res.ok) { state = snapshot; showToast(res.reason, 'error'); return; }
             await clearAllImagesFromIDB();
-            activeInventoryCategory = 'ALL';
-            closeOnboardingModal();
-            renderAll();
-            showToast('Demo agency loaded.');
-        }
-
-        function openLightbox(title, src) {
-            if (!src) return;
-            document.getElementById('lightboxTitle').textContent = title;
-            document.getElementById('lightboxImg').src = src;
-            document.getElementById('imageLightbox').classList.remove('hidden');
-            pushOverlay('imageLightbox', closeLightbox);
-        }
-        function closeLightbox() {
-            document.getElementById('imageLightbox').classList.add('hidden');
-            document.getElementById('lightboxImg').src = '';
-            popOverlay('imageLightbox');
-        }
-
-        // =========================================================
-        // BACKUP EXPORT, IMPORT & CLEAR ALL
-        // =========================================================
-        async function exportAgencyJSON() {
-            const exportPayload = deepClone(state);
-            exportPayload.schemaVersion = SCHEMA_VERSION;
-            exportPayload.embeddedImages = {};
-            let missingImages = 0;
-
-            const refIds = new Set();
-            if (state.agency?.bannerImgId) refIds.add(state.agency.bannerImgId);
-            state.machines.forEach(m => { if (m.imgId) refIds.add(m.imgId); });
-            state.flights.forEach(f => { if (f.imgId) refIds.add(f.imgId); });
-
-            for (const id of refIds) {
-                const dataUrl = await getImageFromIDB(id);
-                if (dataUrl) exportPayload.embeddedImages[id] = dataUrl;
-                else missingImages++;
-            }
-
-            const blob = new Blob([JSON.stringify(exportPayload, null, 2)], { type: 'application/json' });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            const slug = (state.agency.name || 'sfs-agency').toLowerCase().replace(/[^a-z0-9]+/g, '-');
-            a.href = url;
-            a.download = `${slug}-backup-${new Date().toISOString().slice(0, 10)}.json`;
-            document.body.appendChild(a);
-            a.click();
-            a.remove();
-            URL.revokeObjectURL(url);
-
-            state.meta.lastBackupAt = Date.now();
-            state.meta.changesSinceBackup = 0;
+            state = createDemoState();
             persistState(false);
-
-            if (missingImages > 0) {
-                showToast(`Backup exported, but ${missingImages} image(s) could not be loaded and were left out.`, 'warning');
-            } else {
-                showToast('Agency backup exported (including images).');
-            }
-        }
-
-        function handleImportFile(e) {
-            const file = e.target.files?.[0];
-            e.target.value = '';
-            if (!file) return;
-            const reader = new FileReader();
-            reader.onload = () => {
-                let parsed;
-                try {
-                    parsed = JSON.parse(reader.result);
-                } catch {
-                    showToast('Invalid JSON file. Could not parse backup.', 'error');
-                    return;
-                }
-                if (!parsed || typeof parsed !== 'object') {
-                    showToast('Invalid backup structure.', 'error');
-                    return;
-                }
-                openConfirmModal(
-                    'Overwrite Current Agency?',
-                    'Importing this backup will replace your current space agency, fleet inventory, and flight logs. Continue?',
-                    'Import Backup',
-                    () => executeValidatedImport(parsed)
-                );
-            };
-            reader.readAsText(file);
-        }
-
-        async function executeValidatedImport(parsed) {
-            let skipped = 0;
-            const embedded = (parsed.embeddedImages && typeof parsed.embeddedImages === 'object') ? parsed.embeddedImages : {};
-            const validImgIds = new Set();
-            const imagesToSave = [];
-
-            for (const [k, v] of Object.entries(embedded)) {
-                if (isSafeId(k) && typeof v === 'string' && v.startsWith('data:image/')) {
-                    validImgIds.add(k);
-                    imagesToSave.push([k, v]);
-                }
-            }
-
-            const newState = createFreshState(typeof parsed.agency?.name === 'string' && parsed.agency.name.trim() ? parsed.agency.name.trim() : 'Imported Agency');
-            newState.isDemo = false;
-            if (typeof parsed.agency?.logo === 'string' && parsed.agency.logo.startsWith('data:image/')) {
-                newState.agency.logo = parsed.agency.logo;
-            }
-            if (isSafeId(parsed.agency?.bannerImgId) && validImgIds.has(parsed.agency.bannerImgId)) {
-                newState.agency.bannerImgId = parsed.agency.bannerImgId;
-            }
-            newState.agency.bannerPositionY = clampInt(parsed.agency?.bannerPositionY, 0, 100, 50);
-            if (Array.isArray(parsed.customCategories)) {
-                newState.customCategories = parsed.customCategories
-                    .filter(c => typeof c === 'string' && c.trim() && !CORE_CATEGORIES.includes(c.trim()))
-                    .map(c => c.trim());
-            }
-            if (parsed.naming && typeof parsed.naming === 'object') {
-                newState.naming = Object.assign(getDefaultNaming(), parsed.naming);
-            }
-
-            const allowedCats = new Set([...CORE_CATEGORIES, ...newState.customCategories]);
-
-            // Validate machines
-            if (Array.isArray(parsed.machines)) {
-                for (const m of parsed.machines) {
-                    if (!m || typeof m !== 'object' || !isSafeId(m.id) || typeof m.name !== 'string' || !m.name.trim()) {
-                        skipped++;
-                        continue;
-                    }
-                    const cat = allowedCats.has(m.category) ? m.category : 'Satellites';
-                    const status = VALID_STATUSES.includes(m.status) ? m.status : 'Operational';
-                    let imgId = (isSafeId(m.imgId) && validImgIds.has(m.imgId)) ? m.imgId : null;
-                    if (!imgId && typeof m.image === 'string' && m.image.startsWith('data:image/')) {
-                        imgId = genId('img_m');
-                        imagesToSave.push([imgId, m.image]);
-                    }
-                    const clean = {
-                        id: m.id,
-                        category: cat,
-                        name: m.name.trim(),
-                        status,
-                        body: typeof m.body === 'string' ? m.body : 'E',
-                        notes: typeof m.notes === 'string' ? m.notes : '',
-                        imgId
-                    };
-                    if (cat === 'Rockets') {
-                        clean.stages = clampInt(m.stages, 1, 10, 3);
-                        clean.payloadNote = typeof m.payloadNote === 'string' ? m.payloadNote : '';
-                    } else if (cat === 'Stations') {
-                        clean.totalPorts = clampInt(m.totalPorts, 0, 50, 4);
-                        clean.occupiedPorts = clampInt(m.occupiedPorts, 0, clean.totalPorts, 0);
-                        clean.modules = Array.isArray(m.modules)
-                            ? m.modules.filter(x => x && typeof x.code === 'string').map(x => ({
-                                id: isSafeId(x.id) ? x.id : genId('mod'),
-                                code: x.code.trim(),
-                                docked: !!x.docked
-                            }))
-                            : [];
-                    }
-                    newState.machines.push(clean);
-                }
-            }
-
-            // Validate flights
-            if (Array.isArray(parsed.flights)) {
-                for (const f of parsed.flights) {
-                    if (!f || typeof f !== 'object' || !isSafeId(f.id) || typeof f.number !== 'string' || !f.number.trim()) {
-                        skipped++;
-                        continue;
-                    }
-                    const outcome = VALID_OUTCOMES.includes(f.outcome) ? f.outcome : 'Unknown';
-                    let imgId = (isSafeId(f.imgId) && validImgIds.has(f.imgId)) ? f.imgId : null;
-                    if (!imgId && typeof f.image === 'string' && f.image.startsWith('data:image/')) {
-                        imgId = genId('img_f');
-                        imagesToSave.push([imgId, f.image]);
-                    }
-                    newState.flights.push({
-                        id: f.id,
-                        number: f.number.trim(),
-                        date: typeof f.date === 'string' ? f.date : '',
-                        rocketId: isSafeId(f.rocketId) ? f.rocketId : null,
-                        rocketFallbackName: typeof f.rocketFallbackName === 'string' ? f.rocketFallbackName : (typeof f.rocketName === 'string' ? f.rocketName : 'Unknown Vehicle'),
-                        objectiveType: ['asset', 'station', 'test', 'crew', 'custom'].includes(f.objectiveType) ? f.objectiveType : 'custom',
-                        assetId: isSafeId(f.assetId) ? f.assetId : null,
-                        assetFallbackName: typeof f.assetFallbackName === 'string' ? f.assetFallbackName : '',
-                        stationId: isSafeId(f.stationId) ? f.stationId : null,
-                        stationFallbackName: typeof f.stationFallbackName === 'string' ? f.stationFallbackName : '',
-                        stationModule: typeof f.stationModule === 'string' ? f.stationModule : '',
-                        seqNumber: clampInt(f.seqNumber, 1, 999, 1),
-                        objectiveText: typeof f.objectiveText === 'string' ? f.objectiveText : '',
-                        outcome,
-                        notes: typeof f.notes === 'string' ? f.notes : '',
-                        imgId
-                    });
-                }
-            }
-
-            migrateFlights(newState);
-
-            const snapshot = deepClone(state);
-            state = newState;
-            const res = persistState(false);
-            if (!res.ok) {
-                state = snapshot;
-                showToast(res.reason, 'error');
-                return;
-            }
-
-            for (const [id, dataUrl] of imagesToSave) {
-                try { await saveImageToIDB(id, dataUrl); } catch { /* ignore */ }
-            }
-            await pruneUnreferencedIDBImages(state);
-            activeInventoryCategory = 'ALL';
+            closeOnboardingModal();
+            switchTab('overview');
             renderAll();
-            showToast(skipped > 0 ? `Backup imported (${skipped} invalid item(s) skipped).` : 'Agency backup imported successfully.');
+            updateStorageEstimate();
+            showToast('Loaded Demo Space Agency.');
         }
 
         function confirmClearAllData() {
-            openConfirmModal(
-                'Clear All Agency Data?',
-                'This permanently deletes all rockets, assets, stations, flight logs, and uploaded images from this browser.',
-                'Clear Everything',
-                async () => {
-                    const snapshot = deepClone(state);
-                    state = createFreshState('My Space Agency');
-                    const res = persistState(false);
-                    if (!res.ok) { state = snapshot; showToast(res.reason, 'error'); return; }
+            openConfirmModal({
+                title: 'Clear All Data',
+                message: 'This will permanently erase your agency, inventory, flight logs, and all uploaded images from this browser.',
+                confirmLabel: 'Erase Everything',
+                isDanger: true,
+                onConfirm: async () => {
                     await clearAllImagesFromIDB();
-                    activeInventoryCategory = 'ALL';
+                    try { localStorage.removeItem(STORAGE_KEY); } catch { /* ignore */ }
+                    state = createFreshState('My Space Agency');
+                    persistState(false);
                     renderAll();
-                    showToast('All agency data and images cleared.');
+                    updateStorageEstimate();
+                    openOnboardingModal();
+                    showToast('All local data cleared.');
                 }
-            );
+            });
         }
 
         // =========================================================
-        // DELEGATED EVENT LISTENERS (ZERO INLINE IDS / DATA URLS)
+        // GLOBAL RENDER & INITIALIZATION
         // =========================================================
-        // Overview delegated clicks
-        document.getElementById('view-overview').addEventListener('click', (e) => {
-            const btn = e.target.closest('button[data-action]');
-            if (!btn) return;
-            const action = btn.dataset.action;
-            if (action === 'goto-flight') {
-                expandedFlights[btn.dataset.id] = true;
-                switchTab('flights');
-            } else if (action === 'goto-stations') {
-                goToStations();
-            }
-        });
-
-        // Inventory category bar delegated clicks
-        document.getElementById('inventoryCategoryBar').addEventListener('click', (e) => {
-            const btn = e.target.closest('button[data-action]');
-            if (!btn) return;
-            const action = btn.dataset.action;
-            if (action === 'select-cat') {
-                activeInventoryCategory = btn.dataset.cat;
-                renderInventory();
-            } else if (action === 'open-new-cat') {
-                openCategoryModal();
-            } else if (action === 'delete-cat') {
-                const cat = btn.dataset.cat;
-                const snapshot = deepClone(state);
-                const catIdx = state.customCategories.indexOf(cat);
-                if (catIdx === -1) return;
-                const affectedMachineIds = state.machines.filter(m => m.category === cat).map(m => m.id);
-                state.customCategories.splice(catIdx, 1);
-                state.machines.forEach(m => { if (m.category === cat) m.category = 'Satellites'; });
-                const res = persistState();
-                if (!res.ok) { state = snapshot; showToast(res.reason, 'error'); return; }
-                if (activeInventoryCategory === cat) activeInventoryCategory = 'ALL';
-                renderInventory();
-                showToast(`Deleted category "${cat}".`, 'info', () => {
-                    if (!state.customCategories.includes(cat)) state.customCategories.splice(catIdx, 0, cat);
-                    state.machines.forEach(m => { if (affectedMachineIds.includes(m.id)) m.category = cat; });
-                    persistState(false);
-                    renderInventory();
-                });
-            }
-        });
-
-        // Inventory cards delegated clicks & module checkboxes
-        document.getElementById('inventoryGrid').addEventListener('click', async (e) => {
-            const btn = e.target.closest('button[data-action]');
-            if (!btn) return;
-            const action = btn.dataset.action;
-            const id = btn.dataset.id;
-
-            if (action === 'toggle-card-details') {
-                expandedCardDetails[id] = expandedCardDetails[id] === false ? true : false;
-                renderInventory();
-            } else if (action === 'toggle-station') {
-                expandedStations[id] = !expandedStations[id];
-                renderInventory();
-            } else if (action === 'lightbox-machine') {
-                const m = state.machines.find(x => x.id === id);
-                if (m && m.imgId) openLightbox(m.name, imageCache.get(m.imgId));
-            } else if (action === 'edit-machine') {
-                openMachineDrawer(id);
-            } else if (action === 'delete-machine') {
-                const idx = state.machines.findIndex(x => x.id === id);
-                if (idx === -1) return;
-                const removed = deepClone(state.machines[idx]);
-                const savedImgData = removed.imgId ? (await getImageFromIDB(removed.imgId)) : null;
-                const affectedFlights = [];
-                state.flights.forEach(f => {
-                    if (f.rocketId === removed.id) {
-                        affectedFlights.push({ id: f.id, prevFallback: f.rocketFallbackName });
-                        f.rocketFallbackName = removed.name;
-                    }
-                });
-
-                const snapshot = deepClone(state);
-                state.machines.splice(idx, 1);
-                const res = persistState();
-                if (!res.ok) { state = snapshot; showToast(res.reason, 'error'); return; }
-                if (removed.imgId) await deleteImageFromIDB(removed.imgId);
-                renderAll();
-
-                showToast(`Deleted ${removed.name}.`, 'info', async () => {
-                    if (!state.machines.some(x => x.id === removed.id)) {
-                        state.machines.splice(Math.min(idx, state.machines.length), 0, removed);
-                    }
-                    affectedFlights.forEach(af => {
-                        const f = state.flights.find(x => x.id === af.id);
-                        if (f) f.rocketFallbackName = af.prevFallback;
-                    });
-                    if (removed.imgId && savedImgData) {
-                        try { await saveImageToIDB(removed.imgId, savedImgData); } catch { /* ignore */ }
-                    }
-                    persistState(false);
-                    renderAll();
-                });
-            } else if (action === 'add-module') {
-                const input = document.getElementById('modInput_' + id);
-                const code = (input?.value || '').trim().toUpperCase();
-                if (!code) return;
-                const st = state.machines.find(x => x.id === id);
-                if (!st) return;
-                const snapshot = deepClone(state);
-                st.modules = st.modules || [];
-                st.modules.push({ id: genId('mod'), code, docked: false });
-                const res = persistState();
-                if (!res.ok) { state = snapshot; showToast(res.reason, 'error'); return; }
-                renderInventory();
-            } else if (action === 'delete-module') {
-                const modId = btn.dataset.mod;
-                const st = state.machines.find(x => x.id === id);
-                if (!st || !Array.isArray(st.modules)) return;
-                const mIdx = st.modules.findIndex(x => x.id === modId);
-                if (mIdx === -1) return;
-                const removedMod = deepClone(st.modules[mIdx]);
-                const snapshot = deepClone(state);
-                st.modules.splice(mIdx, 1);
-                const res = persistState();
-                if (!res.ok) { state = snapshot; showToast(res.reason, 'error'); return; }
-                renderInventory();
-                showToast(`Removed module ${removedMod.code}.`, 'info', () => {
-                    const target = state.machines.find(x => x.id === id);
-                    if (target) {
-                        target.modules = target.modules || [];
-                        target.modules.splice(Math.min(mIdx, target.modules.length), 0, removedMod);
-                        persistState(false);
-                        renderInventory();
-                    }
-                });
-            }
-        });
-
-        document.getElementById('inventoryGrid').addEventListener('change', (e) => {
-            const cb = e.target.closest('input[data-action="toggle-module"]');
-            if (!cb) return;
-            const st = state.machines.find(x => x.id === cb.dataset.id);
-            const mod = st?.modules?.find(x => x.id === cb.dataset.mod);
-            if (!mod) return;
-            const prev = mod.docked;
-            mod.docked = cb.checked;
-            const res = persistState();
-            if (!res.ok) { mod.docked = prev; cb.checked = prev; showToast(res.reason, 'error'); return; }
+        function renderAll() {
+            renderAgencyBranding();
+            updateBackupStatusUI();
+            renderOverview();
             renderInventory();
-        });
+            renderFlightLog();
+            if (activeTab === 'settings') renderSettings();
+        }
 
-        // Flight Log delegated clicks
-        document.getElementById('flightLogContainer').addEventListener('click', async (e) => {
-            const btn = e.target.closest('button[data-action]');
-            if (!btn) return;
-            const action = btn.dataset.action;
-            const id = btn.dataset.id;
-
-            if (action === 'toggle-flight') {
-                expandedFlights[id] = !expandedFlights[id];
-                renderFlightLog();
-            } else if (action === 'lightbox-flight') {
-                const f = state.flights.find(x => x.id === id);
-                if (f && f.imgId) openLightbox(`Flight ${f.number}`, imageCache.get(f.imgId));
-            } else if (action === 'edit-flight') {
-                openFlightDrawer(id);
-            } else if (action === 'delete-flight') {
-                const idx = state.flights.findIndex(x => x.id === id);
-                if (idx === -1) return;
-                const removed = deepClone(state.flights[idx]);
-                const savedImgData = removed.imgId ? (await getImageFromIDB(removed.imgId)) : null;
-                const snapshot = deepClone(state);
-                state.flights.splice(idx, 1);
-                const res = persistState();
-                if (!res.ok) { state = snapshot; showToast(res.reason, 'error'); return; }
-                if (removed.imgId) await deleteImageFromIDB(removed.imgId);
-                renderAll();
-                showToast(`Deleted flight ${removed.number}.`, 'info', async () => {
-                    if (!state.flights.some(x => x.id === removed.id)) {
-                        state.flights.splice(Math.min(idx, state.flights.length), 0, removed);
-                    }
-                    if (removed.imgId && savedImgData) {
-                        try { await saveImageToIDB(removed.imgId, savedImgData); } catch { /* ignore */ }
-                    }
-                    persistState(false);
-                    renderAll();
-                });
-            }
-        });
-
-        // Settings Naming Tables delegated clicks
-        document.getElementById('namingTablesContainer').addEventListener('click', (e) => {
-            const btn = e.target.closest('button[data-action]');
-            if (!btn) return;
-            const action = btn.dataset.action;
-            const key = btn.dataset.key;
-
-            if (action === 'add-naming') {
-                const f1 = btn.dataset.field1;
-                const f2 = btn.dataset.field2;
-                const v1 = (document.getElementById(`add_${key}_1`)?.value || '').trim();
-                const v2 = (document.getElementById(`add_${key}_2`)?.value || '').trim();
-                if (!v1 || !v2) { showToast('Fill both fields to add an entry.', 'warning'); return; }
-                const snapshot = deepClone(state);
-                state.naming[key] = state.naming[key] || [];
-                state.naming[key].push({ [f1]: v1, [f2]: v2 });
-                const res = persistState();
-                if (!res.ok) { state = snapshot; showToast(res.reason, 'error'); return; }
-                renderSettings();
-                showToast(`Added "${v1}" to naming table.`);
-            } else if (action === 'delete-naming') {
-                const idx = parseInt(btn.dataset.idx, 10);
-                const list = state.naming[key];
-                if (!Array.isArray(list) || idx < 0 || idx >= list.length) return;
-                const removed = deepClone(list[idx]);
-                const snapshot = deepClone(state);
-                list.splice(idx, 1);
-                const res = persistState();
-                if (!res.ok) { state = snapshot; showToast(res.reason, 'error'); return; }
-                renderSettings();
-                showToast('Removed naming entry.', 'info', () => {
-                    state.naming[key] = state.naming[key] || [];
-                    state.naming[key].splice(Math.min(idx, state.naming[key].length), 0, removed);
-                    persistState(false);
-                    renderSettings();
-                });
-            }
-        });
-
-        // Debounced search inputs (150ms)
-        document.getElementById('inventorySearch').addEventListener('input', debounce(() => renderInventory(), 150));
-        document.getElementById('flightSearch').addEventListener('input', debounce(() => renderFlightLog(), 150));
-
-        // =========================================================
-        // APP INITIALIZATION
-        // =========================================================
-        async function initApp() {
-            registerServiceWorker();
-
+        async function init() {
             const loaded = loadState();
             state = loaded.state;
-
             if (loaded.storageUnavailable) {
-                showToast('Local storage is unavailable in this browser mode. Changes will not persist.', 'warning');
+                showToast('Local storage is unavailable in this browser mode. Changes will not persist.', 'error');
             }
 
-            const migratedImgs = await migrateInlineImagesToIDB(state);
-            if (migratedImgs) persistState(false);
+            const migrated = await migrateInlineImagesToIDB(state);
+            if (migrated) persistState(false);
             await hydrateImageCache();
+            await pruneUnreferencedIDBImages(state);
 
-            renderHeader();
-            syncHeaderBrandForViewport();
-            updateBackupStatusUI();
+            // Event Listeners
+            document.getElementById('mobileMenuBtn').addEventListener('click', () => toggleMobileSidebar());
+            document.getElementById('confirmActionBtn').addEventListener('click', async () => {
+                const cb = confirmCallback;
+                closeConfirmModal();
+                if (typeof cb === 'function') await cb();
+            });
 
-            const initialTab = parseHashTab();
-            switchTab(initialTab, false);
+            document.getElementById('inventorySearch').addEventListener('input', debounce(() => renderInventory(), 150));
+            document.getElementById('flightSearch').addEventListener('input', debounce(() => renderFlightLog(), 150));
+
+            window.addEventListener('resize', syncHeaderBrandWithSidebar);
+            document.addEventListener('keydown', (e) => {
+                if (e.key === 'Escape' && overlayStack.length) {
+                    const top = overlayStack[overlayStack.length - 1];
+                    if (top && typeof top.closeFn === 'function') top.closeFn();
+                }
+            });
+
+            syncHeaderBrandWithSidebar();
+            registerServiceWorker();
+            switchTab('overview');
+            renderAll();
 
             if (loaded.firstVisit) {
                 openOnboardingModal();
             }
         }
 
-        initApp();
+        document.addEventListener('DOMContentLoaded', init);
     </script>
 </body>
 </html>
